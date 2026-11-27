@@ -1,6 +1,3 @@
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import writeXlsxFile from 'write-excel-file/browser';
 import { ReportColumnsConfig, VaultFile, VaultFolder } from '../types/vault';
 import { formatBytes, formatDate } from './seedWorkspace';
 
@@ -57,6 +54,7 @@ export async function exportFilesToXlsx(
   columns: ReportColumnsConfig,
   meta: ReportMetadata,
 ): Promise<void> {
+  const { default: writeXlsxFile } = await import('write-excel-file/browser');
   const rows = buildRows(files, folders, columns);
   const colKeys = rows.length > 0 ? Object.keys(rows[0]) : ['Notice'];
   const data: Array<Array<{ value: string | number; type: StringConstructor | NumberConstructor }>> = [];
@@ -96,12 +94,16 @@ export async function exportFilesToXlsx(
   }).toFile(`${safeSlug}.xlsx`);
 }
 
-export function exportFilesToPdf(
+export async function exportFilesToPdf(
   files: VaultFile[],
   folders: VaultFolder[],
   columns: ReportColumnsConfig,
   meta: ReportMetadata,
-): void {
+): Promise<void> {
+  const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
   const activeColCount = Object.values(columns).filter(Boolean).length;
   const orientation = activeColCount > 5 ? 'landscape' : 'portrait';
   const doc = new jsPDF({ orientation, unit: 'pt', format: 'a4' });

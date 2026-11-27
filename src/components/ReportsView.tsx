@@ -10,7 +10,7 @@ interface ReportsViewProps {
   filteredFiles: VaultFile[];
   selectedIds: string[];
   folders: VaultFolder[];
-  onNotify: (msg: string) => void;
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
 export const ReportsView: React.FC<ReportsViewProps> = ({
@@ -33,6 +33,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     sha256: true,
     ocrExcerpt: false,
   });
+  const [exporting, setExporting] = useState<'XLSX' | 'PDF' | null>(null);
 
   const folderMap = useMemo(() => new Map(folders.map((f) => [f.id, f.name])), [folders]);
 
@@ -70,21 +71,35 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   };
 
   const handleExportXlsx = async () => {
-    await exportFilesToXlsx(scopedFiles, folders, columns, {
-      title: title.trim() || 'VaultFiler Inventory Report',
-      scopeLabel,
-      generatedAt: Date.now(),
-    });
-    onNotify(`Exported ${scopedFiles.length} record(s) to XLSX.`);
+    setExporting('XLSX');
+    try {
+      await exportFilesToXlsx(scopedFiles, folders, columns, {
+        title: title.trim() || 'VaultFiler Inventory Report',
+        scopeLabel,
+        generatedAt: Date.now(),
+      });
+      onNotify(`Exported ${scopedFiles.length} record(s) to XLSX.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? `XLSX export failed: ${error.message}` : 'XLSX export failed.', 'error');
+    } finally {
+      setExporting(null);
+    }
   };
 
-  const handleExportPdf = () => {
-    exportFilesToPdf(scopedFiles, folders, columns, {
-      title: title.trim() || 'VaultFiler Inventory Report',
-      scopeLabel,
-      generatedAt: Date.now(),
-    });
-    onNotify(`Exported ${scopedFiles.length} record(s) to PDF.`);
+  const handleExportPdf = async () => {
+    setExporting('PDF');
+    try {
+      await exportFilesToPdf(scopedFiles, folders, columns, {
+        title: title.trim() || 'VaultFiler Inventory Report',
+        scopeLabel,
+        generatedAt: Date.now(),
+      });
+      onNotify(`Exported ${scopedFiles.length} record(s) to PDF.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? `PDF export failed: ${error.message}` : 'PDF export failed.', 'error');
+    } finally {
+      setExporting(null);
+    }
   };
 
   return (
@@ -104,18 +119,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <button
               type="button"
               onClick={handleExportXlsx}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer whitespace-nowrap"
+              disabled={exporting !== null}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>Export XLSX</span>
+              <span>{exporting === 'XLSX' ? 'Preparing XLSX…' : 'Export XLSX'}</span>
             </button>
             <button
               type="button"
               onClick={handleExportPdf}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 cursor-pointer whitespace-nowrap"
+              disabled={exporting !== null}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
               <FileText className="w-4 h-4" />
-              <span>Export PDF</span>
+              <span>{exporting === 'PDF' ? 'Preparing PDF…' : 'Export PDF'}</span>
             </button>
           </div>
         </div>

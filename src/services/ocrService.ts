@@ -1,4 +1,4 @@
-import { createWorker, Worker } from 'tesseract.js';
+import type { Worker } from 'tesseract.js';
 
 export interface OcrResult {
   text: string;
@@ -14,6 +14,7 @@ async function getOcrWorker(onProgress?: (progress: number) => void): Promise<Wo
   }
   if (!workerInitPromise) {
     workerInitPromise = (async () => {
+      const { createWorker } = await import('tesseract.js');
       const worker = await createWorker('eng', 1, {
         logger: (m) => {
           if (m.status === 'recognizing text' && typeof m.progress === 'number' && onProgress) {
