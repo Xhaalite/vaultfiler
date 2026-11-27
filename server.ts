@@ -7,16 +7,26 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const ROOT_DIR = process.env.VAULTFILER_ROOT_DIR
+  ? path.resolve(process.env.VAULTFILER_ROOT_DIR)
+  : __dirname;
+const DIST_DIR = process.env.VAULTFILER_DIST_DIR
+  ? path.resolve(process.env.VAULTFILER_DIST_DIR)
+  : path.resolve(ROOT_DIR, 'dist');
 
 dotenv.config({
-  path: [path.resolve(__dirname, '.env.local'), path.resolve(__dirname, '.env')],
+  path: [path.resolve(ROOT_DIR, '.env.local'), path.resolve(ROOT_DIR, '.env')],
 });
 
 const PORT = Number(process.env.PORT || 3000);
-const SYNC_ROOT = path.resolve(__dirname, '.vault-sync');
+const SYNC_ROOT = process.env.VAULTFILER_SYNC_DIR
+  ? path.resolve(process.env.VAULTFILER_SYNC_DIR)
+  : path.resolve(ROOT_DIR, '.vault-sync');
 
 const SAFE_WORKSPACE_ID = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_ITEM_ID = /^[a-zA-Z0-9_-]{4,80}$/;
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const SERVER_READY_PREFIX = 'VAULTFILER_READY:';
 
 interface EncryptedSyncEnvelope {
   id: string;
@@ -63,6 +73,11 @@ function resolveItemPath(workspaceId: string, itemId: string): string | null {
 function isValidEnvelope(body: unknown): body is EncryptedSyncEnvelope {
   if (!body || typeof body !== 'object') return false;
   const obj = body as Record<string, unknown>;
+  const isBase64 = (value: unknown, maxLength: number) =>
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= maxLength &&
+    /^[A-Za-z0-9+/]*={0,2}$/.test(value);
   return (
     typeof obj.id === 'string' &&
     SAFE_ITEM_ID.test(obj.id) &&
@@ -71,13 +86,61 @@ function isValidEnvelope(body: unknown): body is EncryptedSyncEnvelope {
     typeof obj.updatedAt === 'number' &&
     Number.isFinite(obj.updatedAt) &&
     typeof obj.checksum === 'string' &&
-    obj.checksum.length <= 128 &&
-    typeof obj.iv === 'string' &&
-    typeof obj.salt === 'string' &&
-    typeof obj.metadataCiphertext === 'string' &&
-    typeof obj.metadataIv === 'string' &&
-    (obj.ciphertext === undefined || typeof obj.ciphertext === 'string')
+    /^[a-f0-9]{64}$/.test(obj.checksum) &&
+    isBase64(obj.iv, 128) &&
+    isBase64(obj.salt, 128) &&
+    isBase64(obj.metadataCiphertext, 32 * 1024 * 1024) &&
+    isBase64(obj.metadataIv, 128) &&
+    (obj.ciphertext === undefined || isBase64(obj.ciphertext, 32 * 1024 * 1024))
   );
+}
+
+function getGeminiFailure(error: unknown): {
+  upstreamStatus?: number;
+  responseStatus: number;
+  message: string;
+} {
+  let upstreamStatus: number | undefined;
+  if (error && typeof error === 'object') {
+    const errorRecord = error as { status?: unknown; statusCode?: unknown };
+    const status = errorRecord.status ?? errorRecord.statusCode;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) {
+      upstreamStatus = status;
+    }
+  }
+
+  if (upstreamStatus === 429) {
+    return {
+      upstreamStatus,
+      responseStatus: 429,
+      message: 'Gemini quota or rate limit reached. Check your Google AI Studio quota or try again later.',
+    };
+  }
+  if (upstreamStatus === 400 || upstreamStatus === 401 || upstreamStatus === 403) {
+    return {
+      upstreamStatus,
+      responseStatus: 502,
+      message: `Google rejected the request (HTTP ${upstreamStatus}). Check that the API key is active and the selected Gemini model is available to your account.`,
+    };
+  }
+  if (upstreamStatus && upstreamStatus >= 500) {
+    return {
+      upstreamStatus,
+      responseStatus: 502,
+      message: `Google Gemini is temporarily unavailable (HTTP ${upstreamStatus}). Try again later.`,
+    };
+  }
+  if (upstreamStatus) {
+    return {
+      upstreamStatus,
+      responseStatus: 502,
+      message: `Gemini request failed (HTTP ${upstreamStatus}). Check your API settings and try again.`,
+    };
+  }
+  return {
+    responseStatus: 502,
+    message: 'Unable to reach Google Gemini. Check your internet connection and try again.',
+  };
 }
 
 async function startServer(): Promise<void> {
@@ -85,10 +148,20 @@ async function startServer(): Promise<void> {
 
   const app = express();
   app.disable('x-powered-by');
+  const isDevelopment = process.env.NODE_ENV !== 'production';
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Frame-Options', 'DENY');
+    const scriptSrc = isDevelopment ? "'self' 'unsafe-inline' 'unsafe-eval'" : "'self'";
+    const connectSrc = isDevelopment
+      ? "'self' ws://127.0.0.1:* ws://localhost:*"
+      : "'self'";
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`,
+    );
     next();
   });
 
@@ -238,10 +311,12 @@ async function startServer(): Promise<void> {
         ...(req.body.ciphertext ? { ciphertext: req.body.ciphertext } : {}),
       };
 
-      fs.writeFileSync(itemPath, JSON.stringify(payload), {
+      const tempPath = `${itemPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tempPath, JSON.stringify(payload), {
         encoding: 'utf-8',
         mode: 0o600,
       });
+      fs.renameSync(tempPath, itemPath);
       res.json({
         ok: true,
         id: payload.id,
@@ -273,16 +348,8 @@ async function startServer(): Promise<void> {
 
   // Server-side Gemini AI Assistant endpoint (SSE streaming)
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(503).json({
-        error:
-          'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
-      });
-      return;
-    }
-
     const body = req.body as {
+      apiKey?: unknown;
       messages?: Array<{ role?: unknown; text?: unknown }>;
       workspaceContext?: {
         totalFiles?: unknown;
@@ -292,6 +359,22 @@ async function startServer(): Promise<void> {
         focusedFile?: unknown;
       };
     };
+
+    if (
+    body?.apiKey !== undefined &&
+    (typeof body.apiKey !== 'string' || body.apiKey.trim().length < 20 || body.apiKey.trim().length > 512)
+    ) {
+    res.status(400).json({ error: 'Gemini API key must be between 20 and 512 characters.' });
+    return;
+    }
+    const apiKey =
+    typeof body?.apiKey === 'string' ? body.apiKey.trim() : process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+    res.status(503).json({
+      error: 'Gemini API key is not configured. Add your key in Settings > Secrets.',
+    });
+    return;
+    }
 
     if (!body || !Array.isArray(body.messages) || body.messages.length === 0) {
       res.status(400).json({ error: 'Messages array is required.' });
@@ -401,21 +484,14 @@ async function startServer(): Promise<void> {
     ].join('\n');
 
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+      const ai = new GoogleGenAI({ apiKey });
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
 
-      const stream = await ai.models.generateContentStream({
-        model: 'gemini-4-hydrogen',
+        const stream = await ai.models.generateContentStream({
+          model: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
         contents: sanitizedMessages,
         config: {
           systemInstruction,
@@ -430,17 +506,14 @@ async function startServer(): Promise<void> {
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini request failed.';
+      const failure = getGeminiFailure(err);
+      console.error(
+        `[ai] Gemini request failed${failure.upstreamStatus ? ` (HTTP ${failure.upstreamStatus})` : ''}.`,
+      );
       if (!res.headersSent) {
-        const status =
-          msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')
-            ? 403
-            : msg.includes('RESOURCE_EXHAUSTED')
-              ? 429
-              : 500;
-        res.status(status).json({ error: msg });
+        res.status(failure.responseStatus).json({ error: failure.message });
       } else {
-        res.write(`data: ${JSON.stringify({ error: msg })}\n\n`);
+        res.write(`data: ${JSON.stringify({ error: failure.message })}\n\n`);
         res.end();
       }
     }
@@ -454,15 +527,19 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(DIST_DIR));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+      res.sendFile(path.resolve(DIST_DIR, 'index.html'));
     });
   }
 
-  app.listen(PORT, '127.0.0.1', () => {
-    console.log(`VaultFiler server listening on http://127.0.0.1:${PORT}`);
+  const server = app.listen(PORT, '127.0.0.1', () => {
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      console.error('VaultFiler server did not report a TCP port.');
+      return;
+    }
+    console.log(`${SERVER_READY_PREFIX}${address.port}`);
   });
 }
 

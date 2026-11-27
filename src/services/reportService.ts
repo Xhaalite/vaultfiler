@@ -1,6 +1,6 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
+import writeXlsxFile from 'write-excel-file/browser';
 import { ReportColumnsConfig, VaultFile, VaultFolder } from '../types/vault';
 import { formatBytes, formatDate } from './seedWorkspace';
 
@@ -51,41 +51,49 @@ function buildRows(
   });
 }
 
-export function exportFilesToXlsx(
+export async function exportFilesToXlsx(
   files: VaultFile[],
   folders: VaultFolder[],
   columns: ReportColumnsConfig,
   meta: ReportMetadata,
-): void {
+): Promise<void> {
   const rows = buildRows(files, folders, columns);
-  const wb = XLSX.utils.book_new();
-
-  const inventorySheet = XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ Notice: 'No files in scope' }]);
   const colKeys = rows.length > 0 ? Object.keys(rows[0]) : ['Notice'];
-  inventorySheet['!cols'] = colKeys.map((key) => ({
-    wch: Math.max(key.length + 4, key === 'OCR / Content Excerpt' ? 44 : key === 'File Name' ? 32 : 20),
-  }));
-  XLSX.utils.book_append_sheet(wb, inventorySheet, 'File Inventory');
+  const data: Array<Array<{ value: string | number; type: StringConstructor | NumberConstructor }>> = [];
+  data.push(colKeys.map((key) => ({ value: key, type: String })));
+  if (rows.length === 0) {
+    data.push([{ value: 'No files in scope', type: String }]);
+  } else {
+    for (const row of rows) {
+      data.push(colKeys.map((key) => {
+        const value = row[key];
+        return typeof value === 'number'
+          ? { value, type: Number }
+          : { value: String(value ?? ''), type: String };
+      }));
+    }
+  }
 
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
   const encryptedCount = files.filter((f) => f.encryptionStatus === 'encrypted').length;
   const ocrCount = files.filter((f) => Boolean(f.ocrText)).length;
-
-  const summaryRows = [
-    { Metric: 'Report Title', Value: meta.title },
-    { Metric: 'Scope', Value: meta.scopeLabel },
-    { Metric: 'Generated At', Value: formatDate(meta.generatedAt) },
-    { Metric: 'Total Files', Value: files.length },
-    { Metric: 'Total Size', Value: formatBytes(totalBytes) },
-    { Metric: 'Encrypted Files (AES-256-GCM)', Value: encryptedCount },
-    { Metric: 'OCR Indexed Files', Value: ocrCount },
-  ];
-  const summarySheet = XLSX.utils.json_to_sheet(summaryRows);
-  summarySheet['!cols'] = [{ wch: 32 }, { wch: 42 }];
-  XLSX.utils.book_append_sheet(wb, summarySheet, 'Summary');
+  data.push(
+    [{ value: 'Report Title', type: String }, { value: meta.title, type: String }],
+    [{ value: 'Scope', type: String }, { value: meta.scopeLabel, type: String }],
+    [{ value: 'Generated At', type: String }, { value: formatDate(meta.generatedAt), type: String }],
+    [{ value: 'Total Files', type: String }, { value: files.length, type: Number }],
+    [{ value: 'Total Size', type: String }, { value: formatBytes(totalBytes), type: String }],
+    [{ value: 'Encrypted Files (AES-256-GCM)', type: String }, { value: encryptedCount, type: Number }],
+    [{ value: 'OCR Indexed Files', type: String }, { value: ocrCount, type: Number }],
+  );
 
   const safeSlug = meta.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'vaultfiler-report';
-  XLSX.writeFile(wb, `${safeSlug}.xlsx`);
+  await writeXlsxFile(data, {
+    sheet: 'VaultFiler Report',
+    columns: colKeys.map((key) => ({
+      width: Math.max(key.length + 4, key === 'OCR / Content Excerpt' ? 44 : key === 'File Name' ? 32 : 20),
+    })),
+  }).toFile(`${safeSlug}.xlsx`);
 }
 
 export function exportFilesToPdf(

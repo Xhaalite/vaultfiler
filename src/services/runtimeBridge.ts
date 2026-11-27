@@ -27,15 +27,31 @@ export async function importLocalDirectoryFiles(): Promise<File[]> {
   if (window.electronAPI) {
     const selected = await window.electronAPI.selectDirectory();
     if (!selected) return [];
-    const entries = await window.electronAPI.listDirectory('');
     const collected: File[] = [];
-    for (const entry of entries) {
-      if (entry.isDirectory) continue;
-      const bytes = await window.electronAPI.readFile(entry.name);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      collected.push(new File([copy.buffer], entry.name, { lastModified: entry.modifiedAt }));
-    }
+
+    const visit = async (relativeDir: string) => {
+      const entries = await window.electronAPI!.listDirectory(relativeDir);
+      for (const entry of entries) {
+        const relativePath = relativeDir
+          ? `${relativeDir}/${entry.name}`
+          : entry.name;
+        if (entry.isDirectory) {
+          await visit(relativePath);
+          continue;
+        }
+
+        const bytes = await window.electronAPI!.readFile(relativePath);
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        collected.push(
+          new File([copy.buffer], relativePath.replaceAll('\\', '/'), {
+            lastModified: entry.modifiedAt,
+          }),
+        );
+      }
+    };
+
+    await visit('');
     return collected;
   }
 
@@ -55,4 +71,20 @@ export async function importLocalDirectoryFiles(): Promise<File[]> {
   }
 
   return [];
+}
+
+export async function getSavedGeminiApiKey(): Promise<string | null> {
+  return window.electronAPI ? window.electronAPI.getGeminiApiKey() : null;
+}
+
+export async function saveGeminiApiKey(apiKey: string): Promise<void> {
+  if (window.electronAPI) {
+    await window.electronAPI.saveGeminiApiKey(apiKey);
+  }
+}
+
+export async function clearGeminiApiKey(): Promise<void> {
+  if (window.electronAPI) {
+    await window.electronAPI.clearGeminiApiKey();
+  }
 }

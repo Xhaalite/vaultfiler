@@ -149,6 +149,9 @@ export interface ElectronAPI {
   readFile: (relativePath: string) => Promise<Uint8Array>;
   writeFile: (relativePath: string, data: Uint8Array) => Promise<boolean>;
   deleteFile: (relativePath: string) => Promise<boolean>;
+  getGeminiApiKey: () => Promise<string | null>;
+  saveGeminiApiKey: (apiKey: string) => Promise<void>;
+  clearGeminiApiKey: () => Promise<void>;
 }
 
 declare global {

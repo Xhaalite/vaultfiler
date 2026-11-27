@@ -117,7 +117,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   };
 
   return (
-    <aside className="w-80 xl:w-96 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col overflow-hidden">
+    <aside className="absolute inset-y-0 right-0 z-30 w-full max-w-sm shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col overflow-hidden xl:relative xl:inset-auto xl:z-auto xl:w-80 2xl:w-96">
       <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <VaultIcon
@@ -150,7 +150,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-5 space-y-6">
+      <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-6">
         {/* File Preview */}
         <div>
           <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">

@@ -1,11 +1,15 @@
-import React from 'react';
-import { Monitor, Moon, Sun, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { KeyRound, Monitor, Moon, Sun, Trash2, X } from 'lucide-react';
 import { AccentPalette, ExplorerViewMode, TableDensity, ThemeMode, UISettings } from '../types/vault';
 
 interface CustomizeModalProps {
   open: boolean;
   settings: UISettings;
   onUpdate: (next: UISettings) => void;
+  hasGeminiApiKey: boolean;
+  secureKeyStorage: boolean;
+  onSaveGeminiApiKey: (apiKey: string) => Promise<void>;
+  onRemoveGeminiApiKey: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -13,16 +17,31 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   open,
   settings,
   onUpdate,
+  hasGeminiApiKey,
+  secureKeyStorage,
+  onSaveGeminiApiKey,
+  onRemoveGeminiApiKey,
   onClose,
 }) => {
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [secretBusy, setSecretBusy] = useState(false);
+  const [secretError, setSecretError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setApiKeyInput('');
+      setSecretError(null);
+    }
+  }, [open]);
+
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden">
+      <div className="w-full max-w-lg max-h-[90vh] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden flex flex-col">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Workspace Appearance &amp; Layout
+            Settings
           </h2>
           <button
             type="button"
@@ -33,7 +52,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-5 text-xs">
+        <div className="p-5 space-y-5 text-xs overflow-y-auto">
           {/* Theme */}
           <div>
             <div className="font-semibold text-slate-700 dark:text-slate-200 mb-2">
@@ -159,6 +178,72 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               onChange={(e) => onUpdate({ ...settings, showChecksums: e.target.checked })}
             />
           </label>
+
+          <section className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-100">
+              <KeyRound className="w-4 h-4" />
+              <h3>Secrets</h3>
+            </div>
+            <p className="text-slate-600 dark:text-slate-400">
+              Add your own Google Gemini API key to enable the AI assistant. It is sent through the
+              local VaultFiler server to Google only when you use chat.
+            </p>
+            <label htmlFor="gemini-api-key" className="block font-medium text-slate-700 dark:text-slate-300">
+              Gemini API key
+            </label>
+            <input
+              id="gemini-api-key"
+              type="password"
+              value={apiKeyInput}
+              onChange={(event) => setApiKeyInput(event.target.value)}
+              autoComplete="new-password"
+              maxLength={512}
+              placeholder={hasGeminiApiKey ? 'Saved key (enter a new key to replace)' : 'Paste your API key'}
+              className="w-full px-3 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            />
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {hasGeminiApiKey
+                ? secureKeyStorage
+                  ? 'A key is saved in encrypted operating-system storage.'
+                  : 'A key is active for this app session only; it is not saved to disk.'
+                : 'No API key configured.'}
+            </p>
+            {secretError && <p role="alert" className="text-red-600 dark:text-red-400">{secretError}</p>}
+            <div className="flex justify-end gap-2">
+              {hasGeminiApiKey && (
+                <button
+                  type="button"
+                  disabled={secretBusy}
+                  onClick={() => {
+                    setSecretBusy(true);
+                    setSecretError(null);
+                    void onRemoveGeminiApiKey()
+                      .catch((error: unknown) => setSecretError(error instanceof Error ? error.message : 'Unable to remove API key.'))
+                      .finally(() => setSecretBusy(false));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove key
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={secretBusy || apiKeyInput.trim().length < 20}
+                onClick={() => {
+                  setSecretBusy(true);
+                  setSecretError(null);
+                  void onSaveGeminiApiKey(apiKeyInput)
+                    .then(() => setApiKeyInput(''))
+                    .catch((error: unknown) => setSecretError(error instanceof Error ? error.message : 'Unable to save API key.'))
+                    .finally(() => setSecretBusy(false));
+                }}
+                className="px-3 py-1.5 font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 disabled:opacity-50 cursor-pointer"
+              >
+                {secretBusy ? 'Saving…' : hasGeminiApiKey ? 'Replace key' : 'Save key'}
+              </button>
+            </div>
+          </section>
         </div>
 
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">

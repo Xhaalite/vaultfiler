@@ -153,7 +153,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       )}
 
       {/* Explorer Header & Toolbar */}
-      <div className="px-6 py-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 space-y-3">
+      <div className="px-3 py-3 sm:px-6 sm:py-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
@@ -214,7 +214,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
         {/* Search, Type Filter, Sort & View Controls */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 flex-1 min-w-[260px]">
+          <div className="flex w-full min-w-0 flex-col items-stretch gap-2 sm:flex-row sm:flex-1 sm:min-w-[260px]">
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -226,7 +226,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
               />
             </div>
 
-            <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md">
+            <div className="flex max-w-full items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md overflow-x-auto">
               {(['all', 'document', 'image', 'spreadsheet', 'code'] as const).map((cat) => (
                 <button
                   key={cat}
@@ -244,7 +244,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex w-full sm:w-auto items-center justify-between sm:justify-end gap-2 shrink-0">
             <select
               value={sortField}
               onChange={(e) => onSortChange(e.target.value as SortField)}
@@ -302,7 +302,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       </div>
 
       {/* Main Content Area */}
-      <div className="flex-1 overflow-auto p-6">
+      <div className="min-h-0 flex-1 overflow-auto p-3 sm:p-6">
         {files.length === 0 ? (
           <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 p-12 text-center max-w-lg mx-auto mt-10">
             <p className="text-sm font-medium text-slate-900 dark:text-slate-100">

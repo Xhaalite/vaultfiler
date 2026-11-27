@@ -53,7 +53,7 @@ export const SearchOcrView: React.FC<SearchOcrViewProps> = ({
   }, [files, query, scope]);
 
   return (
-    <div className="flex-1 overflow-y-auto bg-slate-50 dark:bg-slate-950 p-6">
+    <div className="min-h-0 flex-1 min-w-0 overflow-y-auto bg-slate-50 dark:bg-slate-950 p-3 sm:p-6">
       <div className="max-w-6xl mx-auto space-y-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>

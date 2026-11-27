@@ -43,16 +43,11 @@ From the project directory:
 npm install
 ```
 
-Create a `.env.local` file in the project root for the Gemini Assistant:
-
-```dotenv
-GEMINI_API_KEY=your_gemini_api_key
-```
-
-Keep the key private. `.env.local` is ignored by Git. The server loads it at
-startup (and also accepts `.env`); an environment variable already set by your
-shell takes precedence. Restart the server after changing the key. Without a
-key, the rest of the app works, but chat requests return a configuration error.
+To use Gemini, open **Settings** in the app and add your API key under
+**Secrets**. Alternatively, developers may configure `GEMINI_API_KEY` in
+`.env.local` or `.env`; a shell environment variable takes precedence. The
+environment-variable method is optional and requires restarting the server
+after changes.
 
 Start the app:
 
@@ -96,10 +91,16 @@ it does not build the frontend.
 4. To encrypt content, initialize a master passphrase when prompted, then use
    the file's encryption action. The passphrase stays in memory and is cleared
    when you lock the vault or close/reload the app.
-5. To use the assistant, add `GEMINI_API_KEY` as described above, restart the
-   server, and open **AI Assistant**. The **Share Non-Encrypted File Context**
+5. To use the assistant, open **Settings > Secrets**, save your Gemini API key,
+   and open **AI Assistant**. Electron stores this secret using the operating
+   system's encrypted storage; in a browser it remains in memory until reload.
+   The key is sent through the local server to Google only when you chat. The
+   **Share Non-Encrypted File Context**
    option controls whether file context accompanies messages; chat messages
-   themselves are sent to Gemini whenever you use chat.
+   themselves are sent to Gemini whenever you use chat. The default model is
+   `gemini-3.5-flash-lite`; developers can override it with `GEMINI_MODEL`.
+   If Google rejects a request, the assistant reports the upstream status and
+   whether to check key/model access, quota, or connectivity.
 6. To configure sync, open **Cloud & Security**, enable sync, set a workspace
    ID, and save the settings. Unlock the same master passphrase on each client,
    then run **Sync Encrypted Vault Now**. Sync is manual.
@@ -121,6 +122,9 @@ it does not build the frontend.
   Gemini API. Encrypted file contents and the master passphrase are not included
   in that context. Turn context sharing off to send chat prompts without file
   context.
+- Your Gemini API key is not synced or logged. Electron stores it encrypted
+  using OS-backed secure storage; browser builds keep it in memory only. Chat
+  requests pass the key through the local server to Google.
 - Sync encrypts file contents and metadata on the client before sending them.
   The sync server stores envelope files under `.vault-sync/`. It can still see
   envelope identifiers, timestamps, versions, checksums, and sizes.
@@ -128,6 +132,7 @@ it does not build the frontend.
   server binds to loopback by default; do not expose it to an untrusted network
   or use it as a public sync service without adding appropriate authentication,
   authorization, and deployment protections. A workspace ID is not a password.
-- This repository includes Electron main/preload source files, but does not
-  currently provide an Electron dependency, packaging setup, or run script.
-  The supported out-of-the-box workflow is the browser app.
+- The desktop build is available through Electron. Run `npm run electron:dev`
+  for development or `npm run electron:build` to create a Windows NSIS installer
+  in `release/`. `npm run electron:start` builds and launches the production
+  Electron shell locally.

@@ -255,6 +255,10 @@ export async function runTwoWayEncryptedSync(
           salt: envelope.salt,
           encryptedAt: envelope.updatedAt,
         });
+        const actualChecksum = await sha256Hex(plainBytes);
+        if (actualChecksum !== envelope.checksum) {
+          throw new Error(`Remote checksum mismatch for ${meta.file.id}.`);
+        }
 
         let storedBytes = plainBytes;
         let cryptoMeta = meta.file.cryptoMeta;

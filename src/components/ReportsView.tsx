@@ -1,10 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { FileSpreadsheet, FileText } from 'lucide-react';
 import { ReportColumnsConfig, VaultFile, VaultFolder } from '../types/vault';
-import { exportFilesToPdf, exportFilesToPdf as _, exportFilesToXlsx } from '../services/reportService';
+import { exportFilesToPdf, exportFilesToXlsx } from '../services/reportService';
 import { formatBytes, formatDate } from '../services/seedWorkspace';
 
-void _;
 
 interface ReportsViewProps {
   allFiles: VaultFile[];
@@ -70,8 +69,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     setColumns((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const handleExportXlsx = () => {
-    exportFilesToXlsx(scopedFiles, folders, columns, {
+  const handleExportXlsx = async () => {
+    await exportFilesToXlsx(scopedFiles, folders, columns, {
       title: title.trim() || 'VaultFiler Inventory Report',
       scopeLabel,
       generatedAt: Date.now(),
@@ -89,7 +88,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-slate-50 dark:bg-slate-950 p-6">
+    <div className="min-h-0 flex-1 min-w-0 overflow-y-auto bg-slate-50 dark:bg-slate-950 p-3 sm:p-6">
       <div className="max-w-6xl mx-auto space-y-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>

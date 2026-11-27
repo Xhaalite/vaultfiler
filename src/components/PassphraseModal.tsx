@@ -30,8 +30,8 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
     e.preventDefault();
     setError(null);
 
-    if (passphrase.length < 6) {
-      setError('Passphrase must be at least 6 characters.');
+    if (passphrase.length < 12) {
+      setError('Passphrase must be at least 12 characters.');
       return;
     }
     if (isCreating && passphrase !== confirmPassphrase) {
@@ -57,7 +57,7 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden">
+      <div className="w-full max-w-md max-h-[90dvh] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden flex flex-col">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4 text-slate-700 dark:text-slate-200" />
@@ -74,7 +74,7 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
           <p className="text-xs text-slate-600 dark:text-slate-400">
             {isCreating
               ? 'Your passphrase derives an AES-256-GCM key locally via PBKDF2-SHA256 (310,000 iterations). It is never written to disk or sent to any server.'

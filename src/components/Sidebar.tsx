@@ -15,7 +15,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { SyncConfig, UISettings, VaultFile, VaultFolder } from '../types/vault';
+import { ActiveTab, SyncConfig, UISettings, VaultFile, VaultFolder } from '../types/vault';
 import { formatBytes } from '../services/seedWorkspace';
 import { VaultIcon } from './VaultIcon';
 
@@ -46,7 +46,19 @@ interface SidebarProps {
   onOpenCloudSettings: () => void;
   assistantOpen: boolean;
   onToggleAssistant: () => void;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
+  activeTab: ActiveTab;
+  onSelectTab: (tab: ActiveTab) => void;
 }
+
+const APP_NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
+  { id: 'explorer', label: 'Explorer' },
+  { id: 'search-ocr', label: 'Search & OCR' },
+  { id: 'batch', label: 'Batch Studio' },
+  { id: 'reports', label: 'Reports' },
+  { id: 'cloud-security', label: 'Cloud & Security' },
+];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   folders,
@@ -68,6 +80,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenCloudSettings,
   assistantOpen,
   onToggleAssistant,
+  mobileOpen,
+  onCloseMobile,
+  activeTab,
+  onSelectTab,
 }) => {
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
@@ -89,8 +105,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between select-none">
-      <div className="p-4 space-y-6 overflow-y-auto">
+    <aside className={`${mobileOpen ? 'fixed top-14 bottom-0 left-0 z-40 flex w-72 shadow-xl' : 'hidden'} md:static md:z-auto md:flex md:w-64 md:shadow-none shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex-col justify-between select-none`}>
+      <div className="min-h-0 flex-1 p-4 space-y-6 overflow-y-auto">
+        <button
+          type="button"
+          onClick={onCloseMobile}
+          className="md:hidden ml-auto block px-2 py-1 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+        >
+          Close
+        </button>
+        <nav className="md:hidden" aria-label="Application sections">
+          <div className="px-2 mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+            Navigation
+          </div>
+          <div className="space-y-0.5">
+            {APP_NAV_ITEMS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  onSelectTab(item.id);
+                  onCloseMobile();
+                }}
+                aria-current={activeTab === item.id ? 'page' : undefined}
+                className={`w-full px-2.5 py-2 text-left text-sm rounded-md ${
+                  activeTab === item.id
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white font-medium'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </nav>
         {/* Quick Views */}
         <div>
           <div className="px-2 mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -276,7 +324,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Bottom Desktop Controls: Vault Status, Cloud Mode, Theme & Customize */}
-      <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/70 dark:bg-slate-900/80">
+      <div className="shrink-0 p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/70 dark:bg-slate-900/80">
         <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 px-1">
           <span>Local Storage</span>
           <span className="font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200">
@@ -367,7 +415,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer whitespace-nowrap"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Customize</span>
+            <span>Settings</span>
           </button>
         </div>
       </div>

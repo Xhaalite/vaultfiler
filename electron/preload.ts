@@ -8,4 +8,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   writeFile: (relativePath: string, data: Uint8Array) =>
     ipcRenderer.invoke('vault:writeFile', relativePath, data),
   deleteFile: (relativePath: string) => ipcRenderer.invoke('vault:deleteFile', relativePath),
+  getGeminiApiKey: () => ipcRenderer.invoke('secrets:getGeminiApiKey'),
+  saveGeminiApiKey: (apiKey: string) => ipcRenderer.invoke('secrets:saveGeminiApiKey', apiKey),
+  clearGeminiApiKey: () => ipcRenderer.invoke('secrets:clearGeminiApiKey'),
 });

@@ -24,7 +24,13 @@ import {
   localVaultDb,
 } from './services/localVaultDb';
 import { runOfflineOcr } from './services/ocrService';
-import { detectRuntimeCapabilities, importLocalDirectoryFiles } from './services/runtimeBridge';
+import {
+  clearGeminiApiKey as clearSavedGeminiApiKey,
+  detectRuntimeCapabilities,
+  getSavedGeminiApiKey,
+  importLocalDirectoryFiles,
+  saveGeminiApiKey as saveStoredGeminiApiKey,
+} from './services/runtimeBridge';
 import {
   categorizeFile,
   ensureSeedWorkspace,
@@ -59,6 +65,7 @@ export default function App() {
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [hasCanary, setHasCanary] = useState(false);
+  const [geminiApiKey, setGeminiApiKey] = useState<string | null>(null);
 
   // Master passphrase held strictly in React memory (never persisted)
   const [passphrase, setPassphrase] = useState<string | null>(null);
@@ -82,6 +89,7 @@ export default function App() {
   const [ocrActiveFileId, setOcrActiveFileId] = useState<string | null>(null);
   const [ocrProgress, setOcrProgress] = useState<number | null>(null);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [iconTarget, setIconTarget] = useState<
     | { kind: 'file'; file: VaultFile }
     | { kind: 'folder'; folder: VaultFolder }
@@ -125,10 +133,31 @@ export default function App() {
     async function init() {
       await ensureSeedWorkspace();
       await refreshFromDb();
+      try {
+        setGeminiApiKey(await getSavedGeminiApiKey());
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Unable to load saved Gemini API key.', 'error');
+      }
       setLoading(false);
     }
     void init();
-  }, [refreshFromDb]);
+  }, [refreshFromDb, notify]);
+
+  const handleSaveGeminiApiKey = async (apiKey: string) => {
+    const cleaned = apiKey.trim();
+    if (cleaned.length < 20 || cleaned.length > 512) {
+      throw new Error('Enter a valid Gemini API key (20-512 characters).');
+    }
+    await saveStoredGeminiApiKey(cleaned);
+    setGeminiApiKey(cleaned);
+    notify('Gemini API key saved.');
+  };
+
+  const handleRemoveGeminiApiKey = async () => {
+    await clearSavedGeminiApiKey();
+    setGeminiApiKey(null);
+    notify('Gemini API key removed.');
+  };
 
   // Apply Dark/Light theme class on <html>
   useEffect(() => {
@@ -361,6 +390,16 @@ export default function App() {
   };
 
   const handleDeleteFolder = async (folderId: string) => {
+    for (const file of files.filter((f) => f.folderId === folderId)) {
+      await localVaultDb.saveFile({
+        ...file,
+        folderId: null,
+        updatedAt: Date.now(),
+        syncState: syncConfig.enabled ? 'pending-push' : file.syncState,
+        syncVersion: file.syncVersion + 1,
+      });
+      await markModifiedForSync(file.id, 'upsert');
+    }
     await localVaultDb.deleteFolder(folderId);
     await markModifiedForSync(folderId, 'delete');
     if (activeFilter.kind === 'folder' && activeFilter.folderId === folderId) {
@@ -593,7 +632,10 @@ export default function App() {
       ...target,
       starred: !target.starred,
       updatedAt: Date.now(),
+      syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
+      syncVersion: target.syncVersion + 1,
     });
+    await markModifiedForSync(fileId, 'upsert');
     await refreshFromDb();
   };
 
@@ -706,7 +748,7 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="h-dvh w-full overflow-hidden flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <input
         ref={fileInputRef}
         type="file"
@@ -724,17 +766,31 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onImportClick={() => fileInputRef.current?.click()}
+        onToggleSidebar={() => setMobileSidebarOpen((open) => !open)}
         accent={uiSettings.accent}
       />
 
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {mobileSidebarOpen && (
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileSidebarOpen(false)}
+            className="fixed inset-x-0 top-14 bottom-0 z-30 bg-slate-950/40 md:hidden"
+          />
+        )}
         <Sidebar
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
           folders={folders}
           files={files}
           activeFilter={activeFilter}
           onSelectFilter={(filter) => {
             setActiveFilter(filter);
             setActiveTab('explorer');
+            setMobileSidebarOpen(false);
           }}
           onCreateFolder={handleCreateFolder}
           onDeleteFolder={handleDeleteFolder}
@@ -757,7 +813,7 @@ export default function App() {
         />
 
         {loading ? (
-          <div className="flex-1 p-8 space-y-3">
+          <div className="flex-1 min-w-0 p-3 sm:p-8 space-y-3">
             <div className="h-7 w-48 rounded bg-slate-200 dark:bg-slate-800" />
             <div className="h-10 w-full rounded bg-slate-200 dark:bg-slate-800" />
             <div className="h-10 w-full rounded bg-slate-200 dark:bg-slate-800" />
@@ -804,6 +860,14 @@ export default function App() {
               onToggleAssistant={() => setAssistantOpen((v) => !v)}
             />
 
+            {focusedFile && (
+              <button
+                type="button"
+                aria-label="Close file inspector"
+                onClick={() => setFocusedFileId(null)}
+                className="absolute inset-0 z-20 bg-slate-950/30 xl:hidden"
+              />
+            )}
             <InspectorPanel
               file={focusedFile}
               folders={folders}
@@ -882,11 +946,21 @@ export default function App() {
           />
         )}
 
+        {assistantOpen && (
+          <button
+            type="button"
+            aria-label="Close assistant panel"
+            onClick={() => setAssistantOpen(false)}
+            className="absolute inset-0 z-30 bg-slate-950/30 2xl:hidden"
+          />
+        )}
         <AssistantSidebar
           open={assistantOpen}
           files={files}
           folders={folders}
           focusedFile={focusedFile}
+          apiKey={geminiApiKey}
+          onOpenSettings={() => setCustomizeOpen(true)}
           onClose={() => setAssistantOpen(false)}
         />
       </div>
@@ -903,6 +977,10 @@ export default function App() {
         open={customizeOpen}
         settings={uiSettings}
         onUpdate={handleUpdateUiSettings}
+        hasGeminiApiKey={Boolean(geminiApiKey)}
+        secureKeyStorage={runtime.runtime === 'electron'}
+        onSaveGeminiApiKey={handleSaveGeminiApiKey}
+        onRemoveGeminiApiKey={handleRemoveGeminiApiKey}
         onClose={() => setCustomizeOpen(false)}
       />
 
