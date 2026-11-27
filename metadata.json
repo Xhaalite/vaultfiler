@@ -1,0 +1,6 @@
+{
+  "name": "VaultFiler",
+  "description": "Local-first encrypted file management suite with offline OCR search, batch processing, XLSX/PDF reporting, and optional zero-knowledge cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

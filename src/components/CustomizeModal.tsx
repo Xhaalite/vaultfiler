@@ -1,0 +1,176 @@
+import React from 'react';
+import { Monitor, Moon, Sun, X } from 'lucide-react';
+import { AccentPalette, ExplorerViewMode, TableDensity, ThemeMode, UISettings } from '../types/vault';
+
+interface CustomizeModalProps {
+  open: boolean;
+  settings: UISettings;
+  onUpdate: (next: UISettings) => void;
+  onClose: () => void;
+}
+
+export const CustomizeModal: React.FC<CustomizeModalProps> = ({
+  open,
+  settings,
+  onUpdate,
+  onClose,
+}) => {
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Workspace Appearance &amp; Layout
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-5 text-xs">
+          {/* Theme */}
+          <div>
+            <div className="font-semibold text-slate-700 dark:text-slate-200 mb-2">
+              Color Theme
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  { id: 'light', label: 'Light', icon: Sun },
+                  { id: 'dark', label: 'Dark', icon: Moon },
+                  { id: 'system', label: 'System', icon: Monitor },
+                ] as Array<{ id: ThemeMode; label: string; icon: typeof Sun }>
+              ).map((opt) => {
+                const Icon = opt.icon;
+                const active = settings.theme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onUpdate({ ...settings, theme: opt.id })}
+                    className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border font-medium cursor-pointer ${
+                      active
+                        ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Accent Color */}
+          <div>
+            <div className="font-semibold text-slate-700 dark:text-slate-200 mb-2">
+              Primary Action Accent
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {(
+                [
+                  { id: 'cobalt', label: 'Cobalt', swatch: 'bg-blue-600' },
+                  { id: 'emerald', label: 'Emerald', swatch: 'bg-emerald-600' },
+                  { id: 'indigo', label: 'Indigo', swatch: 'bg-indigo-600' },
+                  { id: 'amber', label: 'Amber', swatch: 'bg-amber-600' },
+                ] as Array<{ id: AccentPalette; label: string; swatch: string }>
+              ).map((opt) => {
+                const active = settings.accent === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onUpdate({ ...settings, accent: opt.id })}
+                    className={`flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md border font-medium cursor-pointer ${
+                      active
+                        ? 'border-slate-900 dark:border-slate-100 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <span className={`w-2.5 h-2.5 rounded-sm ${opt.swatch}`} />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Row Density */}
+          <div>
+            <div className="font-semibold text-slate-700 dark:text-slate-200 mb-2">
+              Table Density
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(['compact', 'comfortable'] as TableDensity[]).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => onUpdate({ ...settings, density: d })}
+                  className={`px-3 py-2 rounded-md border capitalize font-medium cursor-pointer ${
+                    settings.density === d
+                      ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {d}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Default View */}
+          <div>
+            <div className="font-semibold text-slate-700 dark:text-slate-200 mb-2">
+              Default Explorer View
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(['table', 'grid'] as ExplorerViewMode[]).map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => onUpdate({ ...settings, defaultView: v })}
+                  className={`px-3 py-2 rounded-md border capitalize font-medium cursor-pointer ${
+                    settings.defaultView === v
+                      ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {v}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Show SHA-256 Checksum */}
+          <label className="flex items-center justify-between pt-1 cursor-pointer">
+            <span className="font-medium text-slate-700 dark:text-slate-200">
+              Show SHA-256 Digest Column in Explorer
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.showChecksums}
+              onChange={(e) => onUpdate({ ...settings, showChecksums: e.target.checked })}
+            />
+          </label>
+        </div>
+
+        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 cursor-pointer"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
