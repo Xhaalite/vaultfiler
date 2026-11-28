@@ -13,9 +13,12 @@ async function getOcrWorker(onProgress?: (progress: number) => void): Promise<Wo
     return sharedWorker;
   }
   if (!workerInitPromise) {
-    workerInitPromise = (async () => {
+    const initialization = (async () => {
       const { createWorker } = await import('tesseract.js');
       const worker = await createWorker('eng', 1, {
+        workerPath: '/ocr-assets/worker.min.js',
+        corePath: '/ocr-assets/core',
+        langPath: '/ocr-assets/lang',
         logger: (m) => {
           if (m.status === 'recognizing text' && typeof m.progress === 'number' && onProgress) {
             onProgress(Math.round(m.progress * 100));
@@ -25,6 +28,12 @@ async function getOcrWorker(onProgress?: (progress: number) => void): Promise<Wo
       sharedWorker = worker;
       return worker;
     })();
+    workerInitPromise = initialization;
+    initialization.catch(() => {
+      if (workerInitPromise === initialization) {
+        workerInitPromise = null;
+      }
+    });
   }
   return workerInitPromise;
 }

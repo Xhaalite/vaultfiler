@@ -14,7 +14,8 @@ Gemini chat, and encrypted sync to the server's local data directory.
   iterations. Encryption is optional; imported files are initially stored as
   plaintext.
 - **Search and OCR:** search filenames, tags, text excerpts, and OCR results.
-  Tesseract.js recognizes text from images locally in the browser.
+  Tesseract.js recognizes text from images locally; the worker, WASM core, and
+  English language model are bundled for offline use.
 - **Batch Studio:** rename, tag, move, encrypt/decrypt, OCR, customize icons,
   and export selected files to ZIP.
 - **Reports:** export a local file inventory to XLSX or PDF.
@@ -27,6 +28,13 @@ Gemini chat, and encrypted sync to the server's local data directory.
 The app seeds sample folders and files on first launch in a new browser
 database. This is demo content stored in the browser, not files imported from
 your computer.
+
+The Electron desktop app keeps its IndexedDB vault at a dedicated, stable
+localhost origin so vault files, folders, settings, and OCR results remain
+available after restart and software updates. The local database is stored
+with Electron's application data; uninstalling the app or clearing its local
+application data can remove it. Browser builds continue to use the current
+browser profile and origin.
 
 ## Requirements
 
@@ -107,9 +115,11 @@ it does not build the frontend.
 
 ## Storage, privacy, and security notes
 
-- Browser data is stored in IndexedDB for the current browser profile and
-  origin. Clearing that site's browser data removes the local vault. Keep
-  separate backups of important files.
+- Data is stored in IndexedDB. Browser builds use the current browser profile
+  and origin; clearing that site's browser data removes the local vault.
+  Electron uses a stable local origin and stores its browser data in the
+  application's user-data directory, which normally survives software
+  updates. Keep separate backups of important files.
 - Encryption protects file contents only after you explicitly encrypt them.
   File names, tags, checksums, OCR text, and other index metadata are stored
   locally in the browser database and are not encrypted there.

@@ -11,6 +11,7 @@ let productionServerUrl: string | null = null;
 let isQuitting = false;
 const GEMINI_KEY_FILE = 'gemini-api-key.bin';
 const SERVER_READY_PREFIX = 'VAULTFILER_READY:';
+const PERSISTENT_APP_PORT = '43187';
 
 function assertTrustedSecretRequest(event: Electron.IpcMainInvokeEvent): void {
   if (event.sender !== mainWindow?.webContents) {
@@ -129,7 +130,7 @@ function startProductionServer(): Promise<string> {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
-      PORT: '0',
+      PORT: PERSISTENT_APP_PORT,
       VAULTFILER_ROOT_DIR: rootDir,
       VAULTFILER_DIST_DIR: distDir,
       VAULTFILER_SYNC_DIR: syncDir,
