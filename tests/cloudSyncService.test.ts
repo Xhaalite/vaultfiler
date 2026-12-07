@@ -8,8 +8,15 @@ import type {
 import {
   isEnvelopeConsistentWithPayload,
   isNewerSyncRevision,
+  runTwoWayEncryptedSync,
 } from '../src/services/cloudSyncService';
-import { sha256Hex } from '../src/services/cryptoService';
+import {
+  arrayBufferToBase64,
+  encryptBytes,
+  encryptJson,
+  sha256Hex,
+} from '../src/services/cryptoService';
+import { localVaultDb } from '../src/services/localVaultDb';
 
 const file: VaultFile = {
   id: 'file_1234',
@@ -86,6 +93,7 @@ describe('isEnvelopeConsistentWithPayload', () => {
       { version: file.syncVersion + 1 },
       { id: 'file_other' },
       { checksum: 'f'.repeat(64) },
+      { version: 3.5 },
     ]) {
       assert.equal(
         await isEnvelopeConsistentWithPayload(fileEnvelope(overrides), {
@@ -107,10 +115,17 @@ describe('isEnvelopeConsistentWithPayload', () => {
     );
     assert.equal(
       await isEnvelopeConsistentWithPayload(
-        fileEnvelope({ version: Number.POSITIVE_INFINITY }),
+          fileEnvelope({ version: Number.POSITIVE_INFINITY }),
         { kind: 'file', file },
       ),
       false,
+    );
+    assert.equal(
+        await isEnvelopeConsistentWithPayload(
+          fileEnvelope({ updatedAt: 200.5 }),
+          { kind: 'file', file },
+        ),
+        false,
     );
     assert.equal(
       await isEnvelopeConsistentWithPayload(
@@ -178,5 +193,146 @@ describe('isNewerSyncRevision', () => {
     assert.equal(isNewerSyncRevision({ updatedAt: 199, version: 99 }, 200, 3), false);
     assert.equal(isNewerSyncRevision({ updatedAt: 200, version: 3 }, 200, 3), false);
     assert.equal(isNewerSyncRevision({ updatedAt: Number.NaN, version: 99 }, 200, 3), false);
+    assert.equal(isNewerSyncRevision({ updatedAt: 201, version: 3.5 }, 200, 3), false);
+    assert.equal(isNewerSyncRevision({ updatedAt: 201.5, version: 99 }, 200, 3), false);
+  });
+});
+
+describe('runTwoWayEncryptedSync rollback protection', () => {
+  async function makeEncryptedFileEnvelope(
+    remoteFile: VaultFile,
+    content: ArrayBuffer,
+  ): Promise<EncryptedSyncEnvelope> {
+    const passphrase = 'a sufficiently long test passphrase';
+    const fileDigest = await sha256Hex(content);
+    const authenticatedFile = { ...remoteFile, sha256: fileDigest };
+    const encryptedContent = await encryptBytes(content, passphrase);
+    const encryptedMetadata = await encryptJson(
+      { kind: 'file', file: authenticatedFile },
+      passphrase,
+      encryptedContent.meta.salt,
+    );
+    return {
+      id: authenticatedFile.id,
+      version: authenticatedFile.syncVersion,
+      updatedAt: authenticatedFile.updatedAt,
+      checksum: fileDigest,
+      iv: encryptedContent.meta.iv,
+      salt: encryptedContent.meta.salt,
+      metadataCiphertext: encryptedMetadata.ciphertextB64,
+      metadataIv: encryptedMetadata.ivB64,
+      ciphertext: arrayBufferToBase64(encryptedContent.ciphertext),
+    };
+  }
+
+  async function syncAgainstEnvelope(
+    envelope: EncryptedSyncEnvelope,
+    manifestUpdatedAt: number,
+  ) {
+    const originals = {
+      getSyncQueue: localVaultDb.getSyncQueue,
+      getAllFiles: localVaultDb.getAllFiles,
+      getAllFolders: localVaultDb.getAllFolders,
+      getBlob: localVaultDb.getBlob,
+      saveFile: localVaultDb.saveFile,
+      saveBlob: localVaultDb.saveBlob,
+      saveFolder: localVaultDb.saveFolder,
+      dequeueSync: localVaultDb.dequeueSync,
+      saveSyncConfig: localVaultDb.saveSyncConfig,
+      appendSyncLog: localVaultDb.appendSyncLog,
+    };
+    const savedFiles: VaultFile[] = [];
+    const savedBlobs: string[] = [];
+    const localFile = { ...file, updatedAt: 200, syncVersion: 3 };
+    localVaultDb.getSyncQueue = async () => [];
+    localVaultDb.getAllFiles = async () => [localFile];
+    localVaultDb.getAllFolders = async () => [];
+    localVaultDb.getBlob = async () => null;
+    localVaultDb.saveFile = async (value) => {
+      savedFiles.push(value);
+    };
+    localVaultDb.saveBlob = async (id) => {
+      savedBlobs.push(id);
+    };
+    localVaultDb.saveFolder = async () => {};
+    localVaultDb.dequeueSync = async () => {};
+    localVaultDb.saveSyncConfig = async () => {};
+    localVaultDb.appendSyncLog = async () => [];
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/manifest')) {
+        return Response.json({
+          items: [{
+            id: envelope.id,
+            version: envelope.version,
+            updatedAt: manifestUpdatedAt,
+            checksum: envelope.checksum,
+            byteLength: 1,
+          }],
+        });
+      }
+      if (url.includes('/items/')) return Response.json(envelope);
+      return new Response(null, { status: 404 });
+    };
+
+    try {
+      const result = await runTwoWayEncryptedSync(
+        {
+          enabled: true,
+          provider: 'vaultfiler-cloud',
+          workspaceId: 'workspace_123',
+          endpointUrl: 'https://sync.example/api/sync',
+          autoSyncOnChanges: false,
+          lastSyncAt: null,
+        },
+        'a sufficiently long test passphrase',
+      );
+      return { result, savedFiles, savedBlobs };
+    } finally {
+      globalThis.fetch = originalFetch;
+      Object.assign(localVaultDb, originals);
+    }
+  }
+
+  it('does not pull an old authenticated envelope when the manifest timestamp is inflated', async () => {
+    const staleFile = { ...file, updatedAt: 100, syncVersion: 2 };
+    const envelope = await makeEncryptedFileEnvelope(
+      staleFile,
+      new TextEncoder().encode('old content').buffer,
+    );
+
+    const { result, savedFiles, savedBlobs } = await syncAgainstEnvelope(envelope, 300);
+    assert.equal(result.pulled, 0);
+    assert.deepEqual(savedFiles, []);
+    assert.deepEqual(savedBlobs, []);
+  });
+
+  it('rejects an envelope whose outer timestamp was raised without re-encrypting metadata', async () => {
+    const staleFile = { ...file, updatedAt: 100, syncVersion: 2 };
+    const envelope = await makeEncryptedFileEnvelope(
+      staleFile,
+      new TextEncoder().encode('old content').buffer,
+    );
+
+    await assert.rejects(
+      syncAgainstEnvelope({ ...envelope, updatedAt: 300 }, 300),
+      /Remote envelope metadata mismatch/,
+    );
+  });
+
+  it('pulls a newer authenticated revision and stores its decrypted file', async () => {
+    const newerFile = { ...file, updatedAt: 300, syncVersion: 4 };
+    const envelope = await makeEncryptedFileEnvelope(
+      newerFile,
+      new TextEncoder().encode('new content').buffer,
+    );
+
+    const { result, savedFiles, savedBlobs } = await syncAgainstEnvelope(envelope, 300);
+    assert.equal(result.pulled, 1);
+    assert.equal(savedFiles[0]?.id, newerFile.id);
+    assert.equal(savedFiles[0]?.updatedAt, newerFile.updatedAt);
+    assert.deepEqual(savedBlobs, [newerFile.id]);
   });
 });

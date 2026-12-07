@@ -70,6 +70,7 @@ It binds to `127.0.0.1` by default. Set `PORT` to use a different local port.
 Useful project commands:
 
 ```sh
+npm test       # Run security and regression tests
 npm run lint   # TypeScript check
 npm run build  # Build the frontend into dist/
 ```

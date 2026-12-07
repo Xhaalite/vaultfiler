@@ -32,12 +32,15 @@ export async function isEnvelopeConsistentWithPayload(
 
   if (item.kind === 'file' && item.file) {
     const file = item.file;
+    const fileVersion = file.syncVersion || 1;
     return (
       envelope.id === file.id &&
-      Number.isFinite(envelope.updatedAt) &&
+      Number.isSafeInteger(envelope.updatedAt) &&
       envelope.updatedAt === file.updatedAt &&
-      Number.isFinite(envelope.version) &&
-      envelope.version === (file.syncVersion || 1) &&
+      Number.isSafeInteger(envelope.version) &&
+      Number.isSafeInteger(fileVersion) &&
+      fileVersion >= 1 &&
+      envelope.version === fileVersion &&
       /^[a-f0-9]{64}$/.test(file.sha256) &&
       envelope.checksum === file.sha256
     );
@@ -50,7 +53,7 @@ export async function isEnvelopeConsistentWithPayload(
     );
     return (
       envelope.id === folder.id &&
-      Number.isFinite(envelope.updatedAt) &&
+      Number.isSafeInteger(envelope.updatedAt) &&
       envelope.updatedAt === folder.updatedAt &&
       envelope.version === 1 &&
       envelope.checksum === checksum
@@ -66,7 +69,11 @@ export function isNewerSyncRevision(
   localVersion = 0,
 ): boolean {
   return (
-    Number.isFinite(revision.updatedAt) &&
+    Number.isSafeInteger(revision.updatedAt) &&
+    Number.isSafeInteger(revision.version) &&
+    revision.version >= 1 &&
+    Number.isSafeInteger(localUpdatedAt) &&
+    Number.isSafeInteger(localVersion) &&
     (revision.updatedAt > localUpdatedAt ||
       (revision.updatedAt === localUpdatedAt && revision.version > localVersion))
   );
