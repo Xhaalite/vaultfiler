@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.2",
   "type": "module",
   "description": "Local-first encrypted file management desktop application",
   "author": "Xhaalite",
