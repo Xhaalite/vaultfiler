@@ -11,6 +11,7 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "node --import tsx --test",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "electron:compile": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outdir=electron-dist --out-extension:.js=.cjs",
@@ -54,7 +55,11 @@
     "wait-on": "^8.0.5"
   },
   "overrides": {
-    "minimatch": "^11.0.1"
+    "@electron/asar": "^4.3.4",
+    "cross-spawn": "^7.1.2",
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.10",
+    "tar": "^8.1.4"
   },
   "allowScripts": {
     "core-js@3.51.0": true,

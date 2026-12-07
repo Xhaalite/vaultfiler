@@ -23,6 +23,55 @@ interface SyncedItemPayload {
   folder?: VaultFolder;
 }
 
+export async function isEnvelopeConsistentWithPayload(
+  envelope: EncryptedSyncEnvelope,
+  payload: unknown,
+): Promise<boolean> {
+  if (!payload || typeof payload !== 'object') return false;
+  const item = payload as Partial<SyncedItemPayload>;
+
+  if (item.kind === 'file' && item.file) {
+    const file = item.file;
+    return (
+      envelope.id === file.id &&
+      Number.isFinite(envelope.updatedAt) &&
+      envelope.updatedAt === file.updatedAt &&
+      Number.isFinite(envelope.version) &&
+      envelope.version === (file.syncVersion || 1) &&
+      /^[a-f0-9]{64}$/.test(file.sha256) &&
+      envelope.checksum === file.sha256
+    );
+  }
+
+  if (item.kind === 'folder' && item.folder) {
+    const folder = item.folder;
+    const checksum = await sha256Hex(
+      new TextEncoder().encode(JSON.stringify(folder)).buffer,
+    );
+    return (
+      envelope.id === folder.id &&
+      Number.isFinite(envelope.updatedAt) &&
+      envelope.updatedAt === folder.updatedAt &&
+      envelope.version === 1 &&
+      envelope.checksum === checksum
+    );
+  }
+
+  return false;
+}
+
+export function isNewerSyncRevision(
+  revision: { updatedAt: number; version: number },
+  localUpdatedAt: number,
+  localVersion = 0,
+): boolean {
+  return (
+    Number.isFinite(revision.updatedAt) &&
+    (revision.updatedAt > localUpdatedAt ||
+      (revision.updatedAt === localUpdatedAt && revision.version > localVersion))
+  );
+}
+
 interface ManifestItem {
   id: string;
   version: number;
@@ -227,7 +276,11 @@ export async function runTwoWayEncryptedSync(
     const localFolder = localFolderMap.get(remote.id);
     const localUpdatedAt = localFile?.updatedAt ?? localFolder?.updatedAt ?? 0;
 
-    if (!localFile && !localFolder || remote.updatedAt > localUpdatedAt) {
+    const localVersion = localFile?.syncVersion ?? (localFolder ? 1 : 0);
+    if (
+      (!localFile && !localFolder) ||
+      isNewerSyncRevision(remote, localUpdatedAt, localVersion)
+    ) {
       const res = await fetch(
         `${base}/${encodeURIComponent(config.workspaceId)}/items/${encodeURIComponent(remote.id)}`,
       );
@@ -239,6 +292,17 @@ export async function runTwoWayEncryptedSync(
         envelope.metadataIv,
         envelope.salt,
       );
+
+      if (
+        envelope.id !== remote.id ||
+        !(await isEnvelopeConsistentWithPayload(envelope, meta))
+      ) {
+        throw new Error(`Remote envelope metadata mismatch for ${remote.id}.`);
+      }
+
+      if (!isNewerSyncRevision(envelope, localUpdatedAt, localVersion)) {
+        continue;
+      }
 
       if (meta.kind === 'folder' && meta.folder) {
         await localVaultDb.saveFolder(meta.folder);
