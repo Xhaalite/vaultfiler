@@ -151,7 +151,7 @@ export default function App() {
   };
 
   const handleRemoveGeminiApiKey = async () => {
-    await clearSavedGeminiApiKey();
+    if (!(await clearSavedGeminiApiKey())) return;
     setGeminiConfigured(false);
     notify('Gemini API key removed.');
   };
@@ -188,7 +188,7 @@ export default function App() {
 
   const markModifiedForSync = async (fileId: string, action: 'upsert' | 'delete') => {
     if (syncConfig.enabled) {
-      await localVaultDb.enqueueSync(fileId, action);
+      await localVaultDb.enqueueSync(fileId, action, syncConfig);
       const q = await localVaultDb.getSyncQueue();
       setPendingSyncCount(q.length);
     }
@@ -400,8 +400,7 @@ export default function App() {
       });
       await markModifiedForSync(file.id, 'upsert');
     }
-    await localVaultDb.deleteFolder(folderId);
-    await markModifiedForSync(folderId, 'delete');
+    await localVaultDb.deleteFolder(folderId, syncConfig);
     if (activeFilter.kind === 'folder' && activeFilter.folderId === folderId) {
       setActiveFilter({ kind: 'all' });
     }
@@ -562,8 +561,7 @@ export default function App() {
 
   const handleDeleteConfirmed = async () => {
     if (!confirmDeleteId) return;
-    await localVaultDb.deleteFileRecord(confirmDeleteId);
-    await markModifiedForSync(confirmDeleteId, 'delete');
+    await localVaultDb.deleteFileRecord(confirmDeleteId, syncConfig);
     if (focusedFileId === confirmDeleteId) setFocusedFileId(null);
     setSelectedIds((prev) => prev.filter((id) => id !== confirmDeleteId));
     setConfirmDeleteId(null);

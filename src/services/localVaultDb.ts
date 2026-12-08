@@ -131,6 +131,44 @@ async function deleteOne(storeName: string, key: string): Promise<void> {
   });
 }
 
+function scopedSyncAction(itemId: string, action: SyncQueueItem['action'], config: SyncConfig): SyncQueueItem {
+  const endpointUrl = config.endpointUrl.replace(/\/+$/, '');
+  return {
+    id: JSON.stringify([endpointUrl, config.workspaceId, itemId]),
+    itemId,
+    endpointUrl,
+    workspaceId: config.workspaceId,
+    mutationId: crypto.randomUUID(),
+    action,
+    queuedAt: Date.now(),
+  };
+}
+
+async function deleteAndQueue(id: string, storeName: string, config?: SyncConfig): Promise<void> {
+  const db = await openDb();
+  const stores = storeName === STORE_FILES ? [storeName, STORE_BLOBS, STORE_SYNC_QUEUE] : [storeName, STORE_SYNC_QUEUE];
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, 'readwrite');
+    const records = tx.objectStore(storeName);
+    const current = records.get(id);
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Deletion aborted.')); };
+    current.onsuccess = () => {
+      const record = current.result as VaultFile | VaultFolder | undefined;
+      if (record && config?.enabled) {
+        const item = scopedSyncAction(id, 'delete', config);
+        item.baseRevision = {
+          updatedAt: record.updatedAt,
+          version: 'syncVersion' in record ? record.syncVersion || 1 : 1,
+        };
+        tx.objectStore(STORE_SYNC_QUEUE).put(item);
+      }
+      records.delete(id);
+      if (storeName === STORE_FILES) tx.objectStore(STORE_BLOBS).delete(id);
+    };
+  });
+}
+
 export const localVaultDb = {
   async getAllFiles(): Promise<VaultFile[]> {
     return getAll<VaultFile>(STORE_FILES);
@@ -192,15 +230,8 @@ export const localVaultDb = {
     });
   },
 
-  async deleteFileRecord(id: string): Promise<void> {
-    const db = await openDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction([STORE_FILES, STORE_BLOBS], 'readwrite');
-      tx.objectStore(STORE_FILES).delete(id);
-      tx.objectStore(STORE_BLOBS).delete(id);
-      tx.oncomplete = () => { db.close(); resolve(); };
-      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('File deletion aborted.')); };
-    });
+  async deleteFileRecord(id: string, config?: SyncConfig): Promise<void> {
+    await deleteAndQueue(id, STORE_FILES, config);
   },
 
   async getBlob(id: string): Promise<ArrayBuffer | null> {
@@ -220,8 +251,8 @@ export const localVaultDb = {
     await putOne(STORE_FOLDERS, folder);
   },
 
-  async deleteFolder(id: string): Promise<void> {
-    await deleteOne(STORE_FOLDERS, id);
+  async deleteFolder(id: string, config?: SyncConfig): Promise<void> {
+    await deleteAndQueue(id, STORE_FOLDERS, config);
   },
 
   async getKv<T>(key: string): Promise<T | null> {
@@ -274,16 +305,58 @@ export const localVaultDb = {
     return getAll<SyncQueueItem>(STORE_SYNC_QUEUE);
   },
 
-  async enqueueSync(id: string, action: 'upsert' | 'delete'): Promise<void> {
-    await putOne<SyncQueueItem>(STORE_SYNC_QUEUE, {
-      id,
-      action,
-      queuedAt: Date.now(),
+  async enqueueSync(itemId: string, action: 'upsert' | 'delete', config: SyncConfig): Promise<void> {
+    await putOne(STORE_SYNC_QUEUE, scopedSyncAction(itemId, action, config));
+  },
+
+  async acknowledgeSync(item?: SyncQueueItem, file?: VaultFile): Promise<void> {
+    if (!item && !file) return;
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_FILES, STORE_SYNC_QUEUE], 'readwrite');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Sync acknowledgment aborted.')); };
+      const queue = tx.objectStore(STORE_SYNC_QUEUE);
+      const clearMatchingAction = () => {
+        if (!item?.mutationId) return;
+        const pending = queue.get(item.id);
+        pending.onsuccess = () => {
+          if (pending.result?.mutationId === item.mutationId) queue.delete(item.id);
+        };
+      };
+      if (!file) {
+        clearMatchingAction();
+        return;
+      }
+      const files = tx.objectStore(STORE_FILES);
+      const current = files.get(file.id);
+      current.onsuccess = () => {
+        const stored = current.result as VaultFile | undefined;
+        if (!stored || stored.updatedAt !== file.updatedAt || stored.syncVersion !== file.syncVersion ||
+            stored.encryptionStatus !== file.encryptionStatus || stored.cryptoMeta?.iv !== file.cryptoMeta?.iv ||
+            stored.cryptoMeta?.salt !== file.cryptoMeta?.salt) return;
+        files.put({ ...stored, syncState: 'synced', lastSyncedAt: Date.now() });
+        clearMatchingAction();
+      };
     });
   },
 
-  async dequeueSync(id: string): Promise<void> {
-    await deleteOne(STORE_SYNC_QUEUE, id);
+  async recordSyncCompletion(config: SyncConfig): Promise<void> {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      const store = tx.objectStore(STORE_KV);
+      const current = store.get('syncConfig');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Could not record sync completion.')); };
+      current.onsuccess = () => {
+        const latest = current.result?.value as SyncConfig | undefined;
+        if (latest?.endpointUrl === config.endpointUrl && latest.workspaceId === config.workspaceId &&
+            latest.enabled) {
+          store.put({ key: 'syncConfig', value: { ...latest, lastSyncAt: Date.now() } });
+        }
+      };
+    });
   },
 
   async clearAll(): Promise<void> {

@@ -49,8 +49,9 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [unscopedDeletes, setUnscopedDeletes] = useState<string[]>([]);
   const [remoteManifest, setRemoteManifest] = useState<
-    Array<{ id: string; updatedAt: number; checksum: string; byteLength: number }>
+    Array<{ id: string; updatedAt: number; checksum?: string; byteLength: number; deleted?: boolean }>
   >([]);
 
   const runtime = detectRuntimeCapabilities();
@@ -129,9 +130,14 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
       await onSaveSyncConfig(draftConfig);
       const res = await runTwoWayEncryptedSync(draftConfig, passphrase);
       await onSyncCompleted(res.logs);
+      setUnscopedDeletes(res.legacyDeletes);
       const manifest = await fetchRemoteManifest(draftConfig);
       setRemoteManifest(manifest);
-      onNotify(`Encrypted sync complete: ${res.pushed} pushed, ${res.pulled} pulled.`);
+      if (res.conflicts || res.legacyDeletes.length) {
+        onNotify(`Sync needs review. ${res.conflicts} conflicts and ${res.legacyDeletes.length} unscoped deletions.`, 'error');
+      } else {
+        onNotify(`Encrypted sync complete. ${res.pushed} pushed, ${res.pulled} pulled, ${res.migrated} upgraded.`);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Sync failed.', 'error');
     } finally {
@@ -366,18 +372,27 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
             </div>
           </form>
 
+          {unscopedDeletes.length > 0 && (
+            <details className="text-xs text-slate-600 dark:text-slate-300">
+              <summary className="cursor-pointer">Pending deletions with no recorded destination</summary>
+              <ul className="max-h-28 overflow-y-auto list-disc pl-5 pt-2 font-mono">
+                {unscopedDeletes.map((id) => <li key={id}>{id}</li>)}
+              </ul>
+            </details>
+          )}
+
           {/* Remote Encrypted Envelope Inspector */}
           {remoteManifest.length > 0 && (
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
               <div className="text-xs font-semibold text-slate-600 dark:text-slate-300 mb-2">
-                Remote Server Manifest (Ciphertext Envelopes Only — {remoteManifest.length} records)
+                Remote server manifest ({remoteManifest.length} records)
               </div>
               <div className="max-h-44 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-100 dark:divide-slate-800 text-xs font-mono">
                 {remoteManifest.map((item) => (
                   <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2">
                     <span className="text-slate-700 dark:text-slate-300">{item.id}.enc.json</span>
                     <span className="text-slate-500 dark:text-slate-400 tabular-nums">
-                      {formatBytes(item.byteLength)} · sha:{item.checksum.slice(0, 10)}
+                      {item.deleted ? 'Deleted' : `${formatBytes(item.byteLength)} · SHA-256 ${item.checksum?.slice(0, 10) ?? 'unknown'}`}
                     </span>
                   </div>
                 ))}

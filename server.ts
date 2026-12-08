@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
@@ -34,6 +34,7 @@ const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const SERVER_READY_PREFIX = 'VAULTFILER_READY:';
 const MAX_WORKSPACES = 32;
 const MAX_WORKSPACE_RECORDS = 2000;
+const MAX_WORKSPACE_TOMBSTONES = 20_000;
 const MAX_WORKSPACE_BYTES = 256 * 1024 * 1024;
 
 interface EncryptedSyncEnvelope {
@@ -91,13 +92,26 @@ function ensureWorkspace(directory: string): boolean {
 
 function workspaceUsage(directory: string, replacing: string) {
   let count = 0;
+  let tombstones = 0;
   let bytes = 0;
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.enc.json') || entry.name === replacing) continue;
-    count++;
-    bytes += fs.lstatSync(path.join(directory, entry.name)).size;
+    const itemPath = path.join(directory, entry.name);
+    const stat = fs.lstatSync(itemPath);
+    if (!stat.isFile() || stat.nlink !== 1) continue;
+    bytes += stat.size;
+    if (stat.size <= 256 && isStoredTombstone(itemPath)) tombstones++;
+    else count++;
   }
-  return { count, bytes };
+  return { count, tombstones, bytes };
+}
+
+function isStoredTombstone(itemPath: string): boolean {
+  try {
+    return readSyncRecord(itemPath)?.record.deleted === true;
+  } catch {
+    return false;
+  }
 }
 
 function resolveItemPath(workspaceId: string, itemId: string): string | null {
@@ -110,6 +124,51 @@ function resolveItemPath(workspaceId: string, itemId: string): string | null {
     return null;
   }
   return isSafeSyncPath(resolved, 'file') ? resolved : null;
+}
+
+type StoredSyncRecord = EncryptedSyncEnvelope | {
+  id: string;
+  version: number;
+  updatedAt: number;
+  deleted: true;
+};
+
+function syncRecordTag(raw: string): string {
+  return `"${createHash('sha256').update(raw).digest('hex')}"`;
+}
+
+function readSyncRecord(itemPath: string): { record: StoredSyncRecord; tag: string } | null {
+  try {
+    const raw = fs.readFileSync(itemPath, 'utf8');
+    return { record: JSON.parse(raw) as StoredSyncRecord, tag: syncRecordTag(raw) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function checkSyncCondition(req: Request, res: Response, current: ReturnType<typeof readSyncRecord>): boolean {
+  const match = req.get('If-Match');
+  const create = req.get('If-None-Match');
+  if ((match && create) || (!match && create !== '*')) {
+    res.status(428).json({ error: 'Refresh the sync manifest before writing.' });
+    return false;
+  }
+  if (current ? match !== current.tag : create !== '*') {
+    res.status(412).json({ error: 'The stored sync revision changed.' });
+    return false;
+  }
+  return true;
+}
+
+function writeSyncRecord(itemPath: string, serialized: string): void {
+  const tempPath = `${itemPath}.${randomBytes(12).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(tempPath, itemPath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
 }
 
 function isValidEnvelope(body: unknown): body is EncryptedSyncEnvelope {
@@ -303,6 +362,8 @@ async function startServer(): Promise<void> {
 
   // Return manifest of encrypted envelopes (never plaintext)
   app.get('/api/sync/:workspaceId/manifest', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-VaultFiler-Sync-Protocol', '2');
     const workspaceId = String(req.params.workspaceId || '');
     const workspaceDir = resolveWorkspaceDir(workspaceId);
     if (!workspaceDir) {
@@ -322,7 +383,8 @@ async function startServer(): Promise<void> {
       id: string;
       version: number;
       updatedAt: number;
-      checksum: string;
+      checksum?: string;
+      mutationTag: string;
       deleted?: boolean;
       byteLength: number;
     }> = [];
@@ -332,13 +394,14 @@ async function startServer(): Promise<void> {
       if (!fullPath.startsWith(workspaceDir + path.sep) || !isSafeSyncPath(fullPath, 'file')) continue;
       try {
         const raw = fs.readFileSync(fullPath, 'utf-8');
-        const parsed = JSON.parse(raw) as EncryptedSyncEnvelope;
+        const parsed = JSON.parse(raw) as StoredSyncRecord;
         items.push({
-          ...(parsed.format === 2 ? { format: 2 as const } : {}),
+          ...('format' in parsed && parsed.format === 2 ? { format: 2 as const } : {}),
           id: parsed.id,
           version: parsed.version,
           updatedAt: parsed.updatedAt,
-          checksum: parsed.checksum,
+          ...('checksum' in parsed ? { checksum: parsed.checksum } : {}),
+          mutationTag: syncRecordTag(raw),
           deleted: Boolean(parsed.deleted),
           byteLength: Buffer.byteLength(raw, 'utf8'),
         });
@@ -368,8 +431,13 @@ async function startServer(): Promise<void> {
         return;
       }
       try {
-        const raw = fs.readFileSync(itemPath, 'utf-8');
-        res.json(JSON.parse(raw));
+        const current = readSyncRecord(itemPath);
+        res.setHeader('Cache-Control', 'no-store');
+        if (!current || current.record.deleted) {
+          res.status(404).json({ error: 'Encrypted record not found.' });
+          return;
+        }
+        res.json(current.record);
       } catch {
         res.status(500).json({ error: 'Unable to read encrypted record.' });
       }
@@ -397,6 +465,23 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const current = readSyncRecord(itemPath);
+      if (!checkSyncCondition(req, res, current)) return;
+      if (req.body.format !== 2 || req.body.deleted) {
+        res.status(409).json({ error: 'Use an updated client to write sync records.' });
+        return;
+      }
+      if (current) {
+        const stored = current.record;
+        const newer = req.body.updatedAt > stored.updatedAt ||
+          (req.body.updatedAt === stored.updatedAt && req.body.version > stored.version);
+        const rewrap = 'checksum' in stored && stored.format === undefined &&
+          req.body.updatedAt === stored.updatedAt && req.body.version === stored.version;
+        if (stored.deleted || (!newer && !rewrap)) {
+          res.status(409).json({ error: 'The stored sync revision cannot be replaced.' });
+          return;
+        }
+      }
       if (!ensureWorkspace(workspaceDir)) {
         res.status(507).json({ error: 'Sync workspace limit reached.' });
         return;
@@ -423,13 +508,7 @@ async function startServer(): Promise<void> {
         res.status(507).json({ error: 'Sync workspace storage limit reached.' });
         return;
       }
-      const tempPath = `${itemPath}.${randomBytes(12).toString('hex')}.tmp`;
-      try {
-        fs.writeFileSync(tempPath, serialized, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
-        fs.renameSync(tempPath, itemPath);
-      } finally {
-        fs.rmSync(tempPath, { force: true });
-      }
+      writeSyncRecord(itemPath, serialized);
       res.json({
         ok: true,
         id: payload.id,
@@ -452,21 +531,46 @@ async function startServer(): Promise<void> {
           .json({ error: 'Invalid workspace or item identifier.' });
         return;
       }
-      if (fs.existsSync(itemPath)) {
-        fs.unlinkSync(itemPath);
+      const current = readSyncRecord(itemPath);
+      if (!checkSyncCondition(req, res, current)) return;
+      if (!current?.record.deleted) {
+        const workspaceDir = path.dirname(itemPath);
+        if (!ensureWorkspace(workspaceDir)) {
+          res.status(507).json({ error: 'Sync workspace limit reached.' });
+          return;
+        }
+        const tombstone = JSON.stringify({
+          id: itemId,
+          version: current?.record.version ?? 1,
+          updatedAt: current?.record.updatedAt ?? Date.now(),
+          deleted: true,
+        } satisfies StoredSyncRecord);
+        const usage = workspaceUsage(workspaceDir, path.basename(itemPath));
+        if (usage.tombstones >= MAX_WORKSPACE_TOMBSTONES ||
+            usage.bytes + Buffer.byteLength(tombstone) > MAX_WORKSPACE_BYTES) {
+          res.status(507).json({ error: 'Sync workspace deletion history limit reached.' });
+          return;
+        }
+        writeSyncRecord(itemPath, tombstone);
       }
       res.json({ ok: true, id: itemId });
     },
   );
 
   let desktopGeminiKey: string | undefined;
-  if (desktop && process.send) {
-    process.on('message', (value: unknown) => {
+  if (desktop) {
+    const port = (process as NodeJS.Process & { parentPort?: Electron.ParentPort }).parentPort;
+    const updateCredential = (value: unknown) => {
       if (!value || typeof value !== 'object' || !('type' in value) ||
-          value.type !== 'gemini-credential' || !('key' in value)) return;
-      if (value.key === null) desktopGeminiKey = undefined;
-      if (typeof value.key === 'string') desktopGeminiKey = value.key;
-    });
+          value.type !== 'gemini-credential' || !('key' in value) ||
+          (value.key !== null && typeof value.key !== 'string')) return;
+      desktopGeminiKey = value.key ?? undefined;
+      if (port && 'requestId' in value && typeof value.requestId === 'string') {
+        port.postMessage({ type: 'gemini-credential-updated', requestId: value.requestId });
+      }
+    };
+    if (port) port.on('message', (event) => updateCredential(event.data));
+    else if (process.send) process.on('message', updateCredential);
   }
   const getGeminiKey = () => desktop ? desktopGeminiKey : process.env.GEMINI_API_KEY;
   let activeChats = 0;

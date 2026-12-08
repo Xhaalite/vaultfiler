@@ -242,8 +242,8 @@ describe('runTwoWayEncryptedSync rollback protection', () => {
       saveFile: localVaultDb.saveFile,
       saveFileWithBlob: localVaultDb.saveFileWithBlob,
       saveFolder: localVaultDb.saveFolder,
-      dequeueSync: localVaultDb.dequeueSync,
-      saveSyncConfig: localVaultDb.saveSyncConfig,
+      acknowledgeSync: localVaultDb.acknowledgeSync,
+      recordSyncCompletion: localVaultDb.recordSyncCompletion,
       appendSyncLog: localVaultDb.appendSyncLog,
     };
     const savedFiles: VaultFile[] = [];
@@ -261,8 +261,8 @@ describe('runTwoWayEncryptedSync rollback protection', () => {
       savedFiles.push(value);
     };
     localVaultDb.saveFolder = async () => {};
-    localVaultDb.dequeueSync = async () => {};
-    localVaultDb.saveSyncConfig = async () => {};
+    localVaultDb.acknowledgeSync = async () => {};
+    localVaultDb.recordSyncCompletion = async () => {};
     localVaultDb.appendSyncLog = async () => [];
 
     const originalFetch = globalThis.fetch;

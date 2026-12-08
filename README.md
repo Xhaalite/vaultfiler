@@ -108,7 +108,13 @@ it does not build the frontend.
    and excerpt, review the preview and enable sharing for that message.
 6. To configure sync, open **Cloud & Security**, enable sync, set a workspace
    ID, and save the settings. Unlock the same master passphrase on each client,
-   then run **Sync Encrypted Vault Now**. Sync is manual.
+   then run **Sync Encrypted Vault Now**. Sync is manual. Update a standalone
+   server before updating clients. An updated client can read an older server,
+   and clients must use the updated protocol to write to an updated server.
+   A deletion on another client blocks re-upload and leaves local copies for
+   review. To restore a copy to sync, re-import it to assign a new record ID.
+   The sync view lists older queued deletions whose destination is unknown.
+   Those deletions stay local for review.
 
 ## Storage, privacy, and security notes
 
@@ -145,3 +151,7 @@ it does not build the frontend.
   or `npm run electron:start` to build and launch the local desktop shell. Run
   `npm run electron:build` to create a Windows NSIS installer
   in `release/`.
+
+For the isolated desktop security smoke test, run the frontend and Electron
+builds, then run `npm run test:electron`. This test uses a temporary profile,
+a synthetic Gemini credential, and loopback networking.

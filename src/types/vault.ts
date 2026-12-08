@@ -87,6 +87,11 @@ export interface SyncConfig {
 
 export interface SyncQueueItem {
   id: string;
+  itemId?: string;
+  endpointUrl?: string;
+  workspaceId?: string;
+  mutationId?: string;
+  baseRevision?: { updatedAt: number; version: number };
   action: 'upsert' | 'delete';
   queuedAt: number;
 }
@@ -135,7 +140,7 @@ export interface ElectronAPI {
   importDirectory: () => Promise<Array<{ name: string; data: Uint8Array; modifiedAt: number }>>;
   hasGeminiApiKey: () => Promise<boolean>;
   saveGeminiApiKey: () => Promise<boolean>;
-  clearGeminiApiKey: () => Promise<void>;
+  clearGeminiApiKey: () => Promise<boolean>;
 }
 
 declare global {

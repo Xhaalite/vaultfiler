@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { pbkdf2Sync } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
@@ -14,22 +15,25 @@ import {
   encryptBytes,
   encryptJson,
   PBKDF2_ITERATIONS,
+  sha256Hex,
   verifyVaultCanary,
 } from '../src/services/cryptoService';
-import { protectFileIndex } from '../src/services/localVaultDb';
+import { localVaultDb, protectFileIndex } from '../src/services/localVaultDb';
 import {
   ASSISTANT_SYSTEM_INSTRUCTION,
   buildAssistantRequest,
   untrustedDocumentText,
 } from '../src/services/assistantContext';
-import type { VaultFile } from '../src/types/vault';
+import { runTwoWayEncryptedSync } from '../src/services/cloudSyncService';
+import { importDirectory } from '../electron/folderImport';
+import type { SyncConfig, SyncLogEntry, SyncQueueItem, VaultFile } from '../src/types/vault';
 
 const passphrase = 'synthetic vault test passphrase';
 const text = (value: string) => new TextEncoder().encode(value);
 
-async function legacyFixture(plaintext: string) {
+async function legacyFixture(plaintext: string, nonce = 9) {
   const salt = new Uint8Array(16).fill(5);
-  const iv = new Uint8Array(12).fill(9);
+  const iv = new Uint8Array(12).fill(nonce);
   const rawKey = new Uint8Array(pbkdf2Sync(passphrase, salt, 310_000, 32, 'sha256'));
   const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt']);
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, text(plaintext));
@@ -118,7 +122,7 @@ test('the release manifest agrees with the npm lockfile', async () => {
 async function withServer(
   desktop: boolean,
   token: string,
-  run: (url: string, child: ChildProcess) => Promise<void>,
+  run: (url: string, child: ChildProcess, root: string) => Promise<void>,
 ) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vaultfiler-test-'));
   const child = spawn(process.execPath, ['server.ts'], {
@@ -154,7 +158,7 @@ async function withServer(
         }
       });
     });
-    await run(url, child);
+    await run(url, child, root);
   } finally {
     child.kill();
     await closed;
@@ -181,7 +185,7 @@ test('desktop API requires its token for sync and AI and keeps provider credenti
       metadataCiphertext: 'AAAAAAAAAAAAAAAAAAAAAA==', metadataIv: 'AAAAAAAAAAAAAAAA',
       metadataSalt: 'AAAAAAAAAAAAAAAAAAAAAA==', format: 2,
     };
-    assert.equal((await fetch(url + item, { method: 'PUT', headers, body: JSON.stringify(envelope) })).status, 200);
+    assert.equal((await fetch(url + item, { method: 'PUT', headers: { ...headers, 'If-None-Match': '*' }, body: JSON.stringify(envelope) })).status, 200);
     assert.equal((await fetch(url + item, { method: 'DELETE' })).status, 401);
     assert.deepEqual(await (await fetch(url + item, { headers })).json(), { ...envelope, deleted: false });
     assert.deepEqual(await (await fetch(url + '/api/ai/status', { headers })).json(), { configured: false });
@@ -209,4 +213,216 @@ test('standalone API defaults to disabled and challenges unauthenticated configu
     const Authorization = 'Basic ' + Buffer.from(`vaultfiler:${token}`).toString('base64');
     assert.deepEqual(await (await fetch(route, { headers: { Authorization } })).json(), { configured: true });
   });
+});
+
+
+test('desktop import rejects hard links and oversized files and skips a junction', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vaultfiler-import-'));
+  try {
+    const selected = path.join(root, 'selected');
+    const outside = path.join(root, 'outside');
+    await mkdir(selected);
+    await mkdir(outside);
+    const marker = path.join(outside, 'marker.txt');
+    await writeFile(marker, 'outside marker');
+    await writeFile(path.join(selected, 'safe.txt'), 'selected marker');
+    await symlink(outside, path.join(selected, 'junction'), process.platform === 'win32' ? 'junction' : 'dir');
+    const canonical = await realpath(selected);
+    assert.deepEqual((await importDirectory(canonical)).map((file) => file.name), ['safe.txt']);
+    const hardLink = path.join(selected, 'hard-link.txt');
+    await link(marker, hardLink);
+    await assert.rejects(importDirectory(canonical), /changed during import or is linked/);
+    await rm(hardLink);
+    const oversized = path.join(selected, 'oversized.txt');
+    await writeFile(oversized, '');
+    await truncate(oversized, 16 * 1024 * 1024 + 1);
+    await assert.rejects(importDirectory(canonical), /import size limit/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('desktop import stops when the selected directory identity changes', async (context) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vaultfiler-import-race-'));
+  try {
+    await writeFile(path.join(root, 'sample.txt'), 'synthetic');
+    const canonical = await realpath(root);
+    const lstat = fs.promises.lstat.bind(fs.promises);
+    let checks = 0;
+    context.mock.method(fs.promises, 'lstat', async (target: string) => {
+      const stat = await lstat(target);
+      if (target === canonical && ++checks === 3) stat.ino += 1;
+      return stat;
+    });
+    await assert.rejects(importDirectory(canonical), /Folder changed during import/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const syncConfig: SyncConfig = {
+  enabled: true, provider: 'vaultfiler-cloud', workspaceId: 'workspace_A',
+  endpointUrl: '/api/sync', autoSyncOnChanges: false, lastSyncAt: null,
+};
+const syntheticTag = '"' + 'f'.repeat(64) + '"';
+const protocolHeaders = { 'X-VaultFiler-Sync-Protocol': '2' };
+
+function stubVault(context: import('node:test').TestContext, queue: SyncQueueItem[] = [], files: VaultFile[] = []) {
+  context.mock.method(localVaultDb, 'getSyncQueue', async () => queue);
+  context.mock.method(localVaultDb, 'getAllFiles', async () => files);
+  context.mock.method(localVaultDb, 'getAllFolders', async () => []);
+  context.mock.method(localVaultDb, 'recordSyncCompletion', async () => {});
+  context.mock.method(localVaultDb, 'appendSyncLog', async (log: SyncLogEntry) => [log]);
+  return context.mock.method(localVaultDb, 'acknowledgeSync', async () => {});
+}
+
+test('queued deletes stay bound to the destination and the version they observed', async (context) => {
+  const acknowledged = stubVault(context, [
+    { id: 'old', action: 'delete', queuedAt: 1 },
+    { id: 'A_one', itemId: 'file_one', workspaceId: 'workspace_A', endpointUrl: '/api/sync',
+      action: 'delete', queuedAt: 2, mutationId: 'mutation_a', baseRevision: { updatedAt: 2, version: 1 } },
+    { id: 'A_newer', itemId: 'file_newer', workspaceId: 'workspace_A', endpointUrl: '/api/sync',
+      action: 'delete', queuedAt: 3, mutationId: 'mutation_b', baseRevision: { updatedAt: 2, version: 1 } },
+  ]);
+  const mutations: Array<{ url: string; headers: Headers }> = [];
+  context.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (input.includes('workspace_B')) return Response.json({ items: [] }, { headers: protocolHeaders });
+    if (init?.method === 'DELETE') {
+      mutations.push({ url: input, headers: new Headers(init.headers) });
+      return Response.json({});
+    }
+    return Response.json({ items: [
+      { id: 'file_one', updatedAt: 2, version: 1, format: 2, mutationTag: syntheticTag },
+      { id: 'file_newer', updatedAt: 4, version: 2, format: 2, mutationTag: syntheticTag },
+    ] }, { headers: protocolHeaders });
+  });
+  // Workspace B has no queued actions. Use an empty manifest so this test only exercises writes.
+  context.mock.method(localVaultDb, 'saveFileWithBlob', async () => { throw new Error('Unexpected pull'); });
+  const wrong = await runTwoWayEncryptedSync({ ...syncConfig, workspaceId: 'workspace_B' }, passphrase);
+  assert.deepEqual(wrong.legacyDeletes, ['old']);
+  assert.equal(mutations.length, 0);
+  const right = await runTwoWayEncryptedSync(syncConfig, passphrase);
+  assert.equal(right.conflicts, 1);
+  assert.equal(right.deletedRemote, 1);
+  assert.deepEqual(mutations.map(({ url }) => url), ['/api/sync/workspace_A/items/file_one']);
+  assert.equal(mutations[0].headers.get('If-Match'), syntheticTag);
+  assert.equal(acknowledged.mock.callCount(), 1);
+});
+
+test('a tombstone blocks stale upload and retains the local copy for review', async (context) => {
+  const file = { id: 'file_deleted', syncVersion: 1, updatedAt: 1 } as VaultFile;
+  stubVault(context, [], [file]);
+  const network = context.mock.method(globalThis, 'fetch', async () => Response.json({
+    items: [{ id: file.id, updatedAt: 2, version: 2, deleted: true, mutationTag: syntheticTag }],
+  }, { headers: protocolHeaders }));
+  const result = await runTwoWayEncryptedSync(syncConfig, passphrase);
+  assert.equal(result.conflicts, 1);
+  assert.equal(result.pushed, 0);
+  assert.equal(network.mock.callCount(), 1);
+});
+
+test('server rejects stale writes and retains deletion tombstones across retries', async () => {
+  await withServer(true, token, async (url) => {
+    const base = url + '/api/sync/workspace_A';
+    const item = base + '/items/file_test';
+    const headers = { 'X-VaultFiler-Token': token, 'Content-Type': 'application/json' };
+    const envelope = {
+      id: 'file_test', version: 3, updatedAt: 3, checksum: 'a'.repeat(64),
+      iv: 'AAAAAAAAAAAAAAAA', salt: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      metadataCiphertext: 'AAAAAAAAAAAAAAAAAAAAAA==', metadataIv: 'AAAAAAAAAAAAAAAA',
+      metadataSalt: 'AAAAAAAAAAAAAAAAAAAAAA==', format: 2,
+    };
+    const put = (record: object, condition: Record<string, string>) =>
+      fetch(item, { method: 'PUT', headers: { ...headers, ...condition }, body: JSON.stringify(record) });
+    const manifest = async () => {
+      const response = await fetch(base + '/manifest', { headers });
+      assert.equal(response.headers.get('X-VaultFiler-Sync-Protocol'), '2');
+      return (await response.json()).items[0];
+    };
+    assert.equal((await put(envelope, {})).status, 428);
+    assert.equal((await put(envelope, { 'If-None-Match': '*' })).status, 200);
+    const before = await manifest();
+    assert.equal((await put({ ...envelope, version: 2, updatedAt: 2 }, { 'If-Match': before.mutationTag })).status, 409);
+    assert.equal((await put({ ...envelope, version: 4, updatedAt: 4 }, { 'If-Match': before.mutationTag })).status, 200);
+    const updated = await manifest();
+    assert.equal((await fetch(item, { method: 'DELETE', headers: { ...headers, 'If-Match': before.mutationTag } })).status, 412);
+    assert.equal((await fetch(item, { method: 'DELETE', headers: { ...headers, 'If-Match': updated.mutationTag } })).status, 200);
+    const tombstone = await manifest();
+    assert.equal(tombstone.deleted, true);
+    assert.equal(tombstone.version, 4);
+    assert.equal(tombstone.checksum, undefined);
+    assert.equal((await fetch(item, { headers })).status, 404);
+    assert.equal((await put(envelope, { 'If-None-Match': '*' })).status, 412);
+    assert.equal((await put({ ...envelope, version: 5, updatedAt: 5 }, { 'If-Match': tombstone.mutationTag })).status, 409);
+    assert.equal((await fetch(item, { method: 'DELETE', headers: { ...headers, 'If-Match': tombstone.mutationTag } })).status, 200);
+    assert.deepEqual(await manifest(), tombstone);
+  });
+});
+
+test('a verified legacy sync envelope migrates without changing its revision', async (context) => {
+  stubVault(context);
+  context.mock.method(localVaultDb, 'saveFileWithBlob', async () => {});
+  await withServer(true, token, async (url, _child, root) => {
+    const config = { ...syncConfig, endpointUrl: url + '/api/sync' };
+    const content = 'synthetic legacy content';
+    const checksum = await sha256Hex(text(content).buffer);
+    const contentFixture = await legacyFixture(content);
+    const file = { id: 'file_legacy', updatedAt: 5, syncVersion: 2, sha256: checksum, encryptionStatus: 'plaintext' };
+    const metadata = await legacyFixture(JSON.stringify({ kind: 'file', file }), 10);
+    const directory = path.join(root, '.vault-sync', config.workspaceId);
+    await mkdir(directory);
+    const recordPath = path.join(directory, file.id + '.enc.json');
+    const old = {
+      id: file.id, version: file.syncVersion, updatedAt: file.updatedAt, checksum,
+      salt: contentFixture.meta.salt, iv: contentFixture.meta.iv, metadataIv: metadata.meta.iv,
+      ciphertext: arrayBufferToBase64(contentFixture.ciphertext),
+      metadataCiphertext: arrayBufferToBase64(metadata.ciphertext),
+    };
+    await writeFile(recordPath, JSON.stringify(old));
+    const realFetch = globalThis.fetch;
+    context.mock.method(globalThis, 'fetch', (input: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set('X-VaultFiler-Token', token);
+      return realFetch(input, { ...init, headers });
+    });
+    const result = await runTwoWayEncryptedSync(config, passphrase);
+    assert.equal(result.migrated, 1);
+    assert.equal(result.pulled, 1);
+    const upgraded = JSON.parse(await readFile(recordPath, 'utf8'));
+    assert.equal(upgraded.format, 2);
+    assert.equal(upgraded.version, old.version);
+    assert.equal(upgraded.updatedAt, old.updatedAt);
+    assert.notEqual(upgraded.checksum, checksum);
+  });
+});
+
+
+test('a retried sync acknowledges the exact authenticated file already stored', async (context) => {
+  const content = text('already uploaded');
+  const file = { id: 'file_retry', name: 'fixture.txt', updatedAt: 3, syncVersion: 2,
+    sha256: await sha256Hex(content.buffer), encryptionStatus: 'plaintext', syncState: 'pending-push' } as VaultFile;
+  const pending = {
+    id: 'scope-retry', itemId: file.id, workspaceId: syncConfig.workspaceId, endpointUrl: syncConfig.endpointUrl,
+    action: 'upsert' as const, mutationId: 'retry-generation', queuedAt: 1,
+  };
+  const acknowledged = stubVault(context, [pending], [file]);
+  const scope = (purpose: string) => JSON.stringify(['VaultFiler sync v2', syncConfig.workspaceId, file.id, purpose]);
+  const contentRecord = await encryptBytes(content.buffer, passphrase, scope('content'));
+  const metadata = await encryptJson({ kind: 'file', file }, passphrase, undefined, scope('metadata'));
+  const envelope = {
+    format: 2, id: file.id, updatedAt: file.updatedAt, version: file.syncVersion,
+    checksum: await sha256Hex(contentRecord.ciphertext), ciphertext: arrayBufferToBase64(contentRecord.ciphertext),
+    iv: contentRecord.meta.iv, salt: contentRecord.meta.salt,
+    metadataIv: metadata.ivB64, metadataSalt: metadata.saltB64, metadataCiphertext: metadata.ciphertextB64,
+  };
+  context.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    assert.equal(init?.method, undefined);
+    return input.endsWith('/manifest')
+      ? Response.json({ items: [envelope] }, { headers: protocolHeaders })
+      : Response.json(envelope);
+  });
+  const result = await runTwoWayEncryptedSync(syncConfig, passphrase);
+  assert.equal(result.pushed, 0);
+  assert.equal(acknowledged.mock.callCount(), 1);
+  assert.deepEqual(acknowledged.mock.calls[0].arguments, [pending, file]);
 });

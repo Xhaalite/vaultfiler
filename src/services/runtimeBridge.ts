@@ -63,8 +63,6 @@ export async function saveGeminiApiKey(): Promise<boolean> {
   return window.electronAPI.saveGeminiApiKey();
 }
 
-export async function clearGeminiApiKey(): Promise<void> {
-  if (window.electronAPI) {
-    await window.electronAPI.clearGeminiApiKey();
-  }
+export async function clearGeminiApiKey(): Promise<boolean> {
+  return window.electronAPI ? window.electronAPI.clearGeminiApiKey() : false;
 }
