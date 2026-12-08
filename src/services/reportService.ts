@@ -41,7 +41,7 @@ function buildRows(
     }
     if (columns.sha256) row['SHA-256 Digest'] = file.sha256.slice(0, 16) + '…';
     if (columns.ocrExcerpt) {
-      const excerpt = file.ocrText || file.textExcerpt || '';
+      const excerpt = file.encryptionStatus === 'plaintext' ? file.ocrText || file.textExcerpt || '' : '';
       row['OCR / Content Excerpt'] = excerpt ? excerpt.slice(0, 140) : '—';
     }
     return row;

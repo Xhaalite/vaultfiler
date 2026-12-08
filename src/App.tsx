@@ -13,6 +13,7 @@ import {
 } from './types/vault';
 import {
   createVaultCanary,
+  PBKDF2_ITERATIONS,
   decryptBytes,
   encryptBytes,
   sha256Hex,
@@ -27,7 +28,7 @@ import { runOfflineOcr } from './services/ocrService';
 import {
   clearGeminiApiKey as clearSavedGeminiApiKey,
   detectRuntimeCapabilities,
-  getSavedGeminiApiKey,
+  getGeminiKeyStatus,
   importLocalDirectoryFiles,
   saveGeminiApiKey as saveStoredGeminiApiKey,
 } from './services/runtimeBridge';
@@ -65,7 +66,7 @@ export default function App() {
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [hasCanary, setHasCanary] = useState(false);
-  const [geminiApiKey, setGeminiApiKey] = useState<string | null>(null);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
 
   // Master passphrase held strictly in React memory (never persisted)
   const [passphrase, setPassphrase] = useState<string | null>(null);
@@ -134,7 +135,7 @@ export default function App() {
       await ensureSeedWorkspace();
       await refreshFromDb();
       try {
-        setGeminiApiKey(await getSavedGeminiApiKey());
+        setGeminiConfigured(await getGeminiKeyStatus());
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Unable to load saved Gemini API key.', 'error');
       }
@@ -143,19 +144,15 @@ export default function App() {
     void init();
   }, [refreshFromDb, notify]);
 
-  const handleSaveGeminiApiKey = async (apiKey: string) => {
-    const cleaned = apiKey.trim();
-    if (cleaned.length < 20 || cleaned.length > 512) {
-      throw new Error('Enter a valid Gemini API key (20-512 characters).');
-    }
-    await saveStoredGeminiApiKey(cleaned);
-    setGeminiApiKey(cleaned);
+  const handleSaveGeminiApiKey = async () => {
+    if (!(await saveStoredGeminiApiKey())) return;
+    setGeminiConfigured(true);
     notify('Gemini API key saved.');
   };
 
   const handleRemoveGeminiApiKey = async () => {
     await clearSavedGeminiApiKey();
-    setGeminiApiKey(null);
+    setGeminiConfigured(false);
     notify('Gemini API key removed.');
   };
 
@@ -264,6 +261,11 @@ export default function App() {
   const handleImportFiles = async (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
+    if (incoming.length > 2000 || incoming.some((file) => file.size > 16 * 1024 * 1024) ||
+        incoming.reduce((total, file) => total + file.size, 0) > 64 * 1024 * 1024) {
+      notify('Import up to 2,000 files, 16 MiB per file, and 64 MiB total.', 'error');
+      return;
+    }
 
     const targetFolderId = activeFilter.kind === 'folder' ? activeFilter.folderId : null;
     for (const rawFile of incoming) {
@@ -298,8 +300,7 @@ export default function App() {
         syncVersion: 1,
       };
 
-      await localVaultDb.saveBlob(id, bytes);
-      await localVaultDb.saveFile(record);
+      await localVaultDb.saveFileWithBlob(record, bytes);
       await markModifiedForSync(id, 'upsert');
     }
 
@@ -366,8 +367,7 @@ export default function App() {
       syncVersion: 1,
     };
 
-    await localVaultDb.saveBlob(id, storedBytes);
-    await localVaultDb.saveFile(record);
+    await localVaultDb.saveFileWithBlob(record, storedBytes);
     await markModifiedForSync(id, 'upsert');
     await refreshFromDb();
     setFocusedFileId(id);
@@ -408,19 +408,7 @@ export default function App() {
     await refreshFromDb();
   };
 
-  const handlePassphraseSubmit = async (
-    candidate: string,
-    isNewOrReset: boolean,
-  ): Promise<boolean> => {
-    if (isNewOrReset) {
-      const canary = await createVaultCanary(candidate);
-      await localVaultDb.saveVaultCanary(canary);
-      setPassphrase(candidate);
-      setHasCanary(true);
-      notify('Master passphrase initialized in memory.');
-      return true;
-    }
-
+  const handlePassphraseSubmit = async (candidate: string): Promise<boolean> => {
     const existing = await localVaultDb.getVaultCanary();
     if (!existing) {
       const canary = await createVaultCanary(candidate);
@@ -432,6 +420,9 @@ export default function App() {
 
     const valid = await verifyVaultCanary(candidate, existing);
     if (!valid) return false;
+    if (existing.iterations !== PBKDF2_ITERATIONS) {
+      await localVaultDb.saveVaultCanary(await createVaultCanary(candidate));
+    }
     setPassphrase(candidate);
     notify('Vault key unlocked in memory.');
     return true;
@@ -448,19 +439,22 @@ export default function App() {
     const raw = await localVaultDb.getBlob(fileId);
     if (!raw) return;
 
-    const { ciphertext, meta } = await encryptBytes(raw, passphrase);
-    await localVaultDb.saveBlob(fileId, ciphertext);
-    await localVaultDb.saveFile({
-      ...target,
-      encryptionStatus: 'encrypted',
-      cryptoMeta: meta,
-      updatedAt: Date.now(),
-      syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
-      syncVersion: target.syncVersion + 1,
-    });
-    await markModifiedForSync(fileId, 'upsert');
-    await refreshFromDb();
-    notify(`Encrypted "${target.name}" with AES-256-GCM.`);
+    try {
+      const { ciphertext, meta } = await encryptBytes(raw, passphrase);
+      await localVaultDb.saveFileWithBlob({
+        ...target,
+        encryptionStatus: 'encrypted',
+        cryptoMeta: meta,
+        updatedAt: Date.now(),
+        syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
+        syncVersion: target.syncVersion + 1,
+      }, ciphertext, target);
+      await markModifiedForSync(fileId, 'upsert');
+      await refreshFromDb();
+      notify(`Encrypted "${target.name}" with AES-256-GCM.`);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Unable to encrypt the file.', 'error');
+    }
   };
 
   const handleDecryptFile = async (fileId: string) => {
@@ -476,15 +470,14 @@ export default function App() {
 
     try {
       const plain = await decryptBytes(raw, passphrase, target.cryptoMeta);
-      await localVaultDb.saveBlob(fileId, plain);
-      await localVaultDb.saveFile({
+      await localVaultDb.saveFileWithBlob({
         ...target,
         encryptionStatus: 'plaintext',
         cryptoMeta: undefined,
         updatedAt: Date.now(),
         syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
         syncVersion: target.syncVersion + 1,
-      });
+      }, plain, target);
       await markModifiedForSync(fileId, 'upsert');
       await refreshFromDb();
       notify(`Decrypted local copy of "${target.name}".`);
@@ -500,21 +493,16 @@ export default function App() {
     const raw = await localVaultDb.getBlob(fileId);
     if (!raw) return;
 
-    let imageBytes = raw;
     if (target.encryptionStatus === 'encrypted') {
-      if (!passphrase || !target.cryptoMeta) {
-        setLockModalOpen(true);
-        notify('Unlock your master passphrase to run OCR on encrypted images.', 'error');
-        return;
-      }
-      imageBytes = await decryptBytes(raw, passphrase, target.cryptoMeta);
+      notify('Persistent OCR indexing is unavailable for encrypted images.', 'error');
+      return;
     }
 
     setOcrActiveFileId(fileId);
     setOcrProgress(0);
     try {
-      const res = await runOfflineOcr(imageBytes, target.mimeType, (pct) => setOcrProgress(pct));
-      await localVaultDb.saveFile({
+      const res = await runOfflineOcr(raw, target.mimeType, (pct) => setOcrProgress(pct));
+      await localVaultDb.saveFileWithBlob({
         ...target,
         ocrText: res.text,
         ocrConfidence: res.confidence,
@@ -522,7 +510,7 @@ export default function App() {
         updatedAt: Date.now(),
         syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
         syncVersion: target.syncVersion + 1,
-      });
+      }, raw, target);
       await markModifiedForSync(fileId, 'upsert');
       await refreshFromDb();
       notify(`OCR indexed "${target.name}" (${res.confidence}% confidence).`);
@@ -956,10 +944,8 @@ export default function App() {
         )}
         <AssistantSidebar
           open={assistantOpen}
-          files={files}
-          folders={folders}
           focusedFile={focusedFile}
-          apiKey={geminiApiKey}
+          geminiConfigured={geminiConfigured}
           onOpenSettings={() => setCustomizeOpen(true)}
           onClose={() => setAssistantOpen(false)}
         />
@@ -977,7 +963,7 @@ export default function App() {
         open={customizeOpen}
         settings={uiSettings}
         onUpdate={handleUpdateUiSettings}
-        hasGeminiApiKey={Boolean(geminiApiKey)}
+        hasGeminiApiKey={geminiConfigured}
         secureKeyStorage={runtime.runtime === 'electron'}
         onSaveGeminiApiKey={handleSaveGeminiApiKey}
         onRemoveGeminiApiKey={handleRemoveGeminiApiKey}

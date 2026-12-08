@@ -173,7 +173,7 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
               </div>
               <div className="flex justify-between">
                 <span>Key Derivation</span>
-                <span className="font-mono text-slate-900 dark:text-slate-100">PBKDF2-SHA256 (310,000 iter)</span>
+                <span className="font-mono text-slate-900 dark:text-slate-100">PBKDF2-SHA256 (600,000 new / 310,000 legacy)</span>
               </div>
               <div className="flex justify-between">
                 <span>Passphrase Storage</span>

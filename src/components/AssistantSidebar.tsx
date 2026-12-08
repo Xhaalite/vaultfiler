@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   Eraser,
@@ -8,7 +8,8 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { VaultFile, VaultFolder } from '../types/vault';
+import { VaultFile } from '../types/vault';
+import { buildAssistantRequest, previewDocumentContext } from '../services/assistantContext';
 
 interface ChatMessage {
   id: string;
@@ -19,10 +20,8 @@ interface ChatMessage {
 
 interface AssistantSidebarProps {
   open: boolean;
-  files: VaultFile[];
-  folders: VaultFolder[];
   focusedFile: VaultFile | null;
-  apiKey: string | null;
+  geminiConfigured: boolean;
   onOpenSettings: () => void;
   onClose: () => void;
 }
@@ -88,10 +87,8 @@ const QUICK_PROMPTS = [
 
 export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
   open,
-  files,
-  folders,
   focusedFile,
-  apiKey,
+  geminiConfigured,
   onOpenSettings,
   onClose,
 }) => {
@@ -103,7 +100,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
     },
   ]);
   const [input, setInput] = useState('');
-  const [shareWorkspaceContext, setShareWorkspaceContext] = useState(true);
+  const [approvedFile, setApprovedFile] = useState<VaultFile | null>(null);
   const [streaming, setStreaming] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -113,47 +110,21 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, streaming]);
 
-  const folderMap = useMemo(() => new Map(folders.map((f) => [f.id, f.name])), [folders]);
+  useEffect(() => {
+    setApprovedFile(null);
+  }, [open, focusedFile]);
 
   if (!open) return null;
 
-  const buildSanitizedContext = () => {
-    if (!shareWorkspaceContext) return undefined;
-
-    return {
-      totalFiles: files.length,
-      encryptedCount: files.filter((f) => f.encryptionStatus === 'encrypted').length,
-      folders: folders.map((f) => f.name),
-      focusedFile: focusedFile
-        ? {
-            name: focusedFile.name,
-            category: focusedFile.category,
-            tags: focusedFile.tags,
-            encrypted: focusedFile.encryptionStatus === 'encrypted',
-            excerpt:
-              focusedFile.encryptionStatus === 'encrypted'
-                ? undefined
-                : focusedFile.ocrText || focusedFile.textExcerpt,
-          }
-        : null,
-      files: files.slice(0, 60).map((f) => ({
-        name: f.name,
-        folder: f.folderId ? folderMap.get(f.folderId) || 'Folder' : 'Root',
-        category: f.category,
-        size: f.size,
-        tags: f.tags,
-        encrypted: f.encryptionStatus === 'encrypted',
-        excerpt:
-          f.encryptionStatus === 'encrypted'
-            ? undefined
-            : (f.ocrText || f.textExcerpt || '').slice(0, 400) || undefined,
-      })),
-    };
-  };
+  const preview = previewDocumentContext(focusedFile);
+  const shareWorkspaceContext = Boolean(preview && approvedFile === focusedFile);
 
   const sendMessage = async (textOverride?: string) => {
     const prompt = (textOverride ?? input).trim();
-    if (!prompt || streaming || !apiKey) return;
+    if (!prompt || streaming || !geminiConfigured) return;
+
+    const request = buildAssistantRequest(prompt, focusedFile, approvedFile);
+    setApprovedFile(null);
 
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}`,
@@ -180,13 +151,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          apiKey,
-          messages: nextHistory
-            .filter((m) => !m.error && m.id !== 'welcome')
-            .map((m) => ({ role: m.role, text: m.text })),
-          workspaceContext: buildSanitizedContext(),
-        }),
+        body: JSON.stringify(request),
       });
 
       if (!response.ok) {
@@ -282,7 +247,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
             aria-label="Configure Gemini API key"
             onClick={onOpenSettings}
             className={`p-1.5 rounded cursor-pointer ${
-              apiKey
+              geminiConfigured
                 ? 'text-emerald-600 dark:text-emerald-400'
                 : 'text-amber-600 dark:text-amber-400'
             }`}
@@ -320,26 +285,27 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
       <div className="shrink-0 px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 space-y-1.5">
         <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
           <span className="font-medium text-slate-700 dark:text-slate-200">
-            Share Non-Encrypted File Context
+            Share focused file name and excerpt for the next message
           </span>
           <input
             type="checkbox"
+            disabled={!preview || streaming}
             checked={shareWorkspaceContext}
-            onChange={(e) => setShareWorkspaceContext(e.target.checked)}
+            onChange={(e) => setApprovedFile(e.target.checked ? focusedFile : null)}
           />
         </label>
         <div className="flex items-start gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
           <Shield className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
           <span>
-            {shareWorkspaceContext
-              ? 'AES-256-GCM encrypted payloads and passphrases are always excluded.'
-              : 'Context sharing off. Chatting in private general-assistant mode.'}
+            {shareWorkspaceContext && preview
+              ? `${preview.name}: ${preview.excerpt || '(no excerpt)'}`
+              : 'Only your next message is sent to Gemini.'}
           </span>
         </div>
       </div>
 
       {/* Messages */}
-      {!apiKey && (
+      {!geminiConfigured && (
         <div className="mx-3 mt-3 min-w-0 p-3 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs leading-relaxed break-words text-amber-900 dark:text-amber-200">
           <p className="font-semibold">Set up Gemini to start chatting</p>
           <p className="mt-1">Add your API key under Settings &gt; Secrets.</p>
@@ -391,7 +357,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
             <button
               key={q}
               type="button"
-              disabled={streaming || !apiKey}
+              disabled={streaming || !geminiConfigured}
               onClick={() => sendMessage(q)}
               className="max-w-[80vw] sm:max-w-none shrink-0 text-left px-2.5 py-1 text-[11px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer truncate"
             >
@@ -411,7 +377,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
       >
         <textarea
           rows={2}
-          disabled={!apiKey}
+          disabled={!geminiConfigured}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -420,7 +386,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
               void sendMessage();
             }
           }}
-          placeholder={apiKey ? 'Ask about your files or anything else...' : 'Add your Gemini API key in Settings to chat'}
+          placeholder={geminiConfigured ? 'Ask about your files or anything else...' : 'Add your Gemini API key in Settings to chat'}
           className="flex-1 px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
 
@@ -436,7 +402,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
         ) : (
           <button
             type="submit"
-            disabled={!input.trim() || !apiKey}
+            disabled={!input.trim() || !geminiConfigured}
             title="Send message"
             className="p-2.5 rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 disabled:opacity-40 cursor-pointer shrink-0"
           >

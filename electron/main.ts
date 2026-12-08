@@ -1,11 +1,13 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage } from 'electron';
 import fs from 'fs';
-import os from 'os';
+import { randomBytes } from 'node:crypto';
 import path from 'path';
 import { spawn, ChildProcess } from 'child_process';
 
 let mainWindow: BrowserWindow | null = null;
-let authorizedBaseDir: string | null = null;
+const apiToken = randomBytes(32).toString('hex');
+let trustedOrigin: string | null = null;
+let importing = false;
 let serverProcess: ChildProcess | null = null;
 let productionServerUrl: string | null = null;
 let isQuitting = false;
@@ -13,8 +15,10 @@ const GEMINI_KEY_FILE = 'gemini-api-key.bin';
 const SERVER_READY_PREFIX = 'VAULTFILER_READY:';
 const PERSISTENT_APP_PORT = '43187';
 
-function assertTrustedSecretRequest(event: Electron.IpcMainInvokeEvent): void {
-  if (event.sender !== mainWindow?.webContents) {
+function assertTrustedFrame(event: Electron.IpcMainInvokeEvent): void {
+  const frame = event.senderFrame;
+  if (!frame || event.sender !== mainWindow?.webContents ||
+      frame !== event.sender.mainFrame || new URL(frame.url).origin !== trustedOrigin) {
     throw new Error('Access denied.');
   }
 }
@@ -36,88 +40,78 @@ function assertSecureStorageAvailable(): void {
   }
 }
 
-function resolveConfinedPath(relativePath: string): string {
-  if (!authorizedBaseDir) {
-    throw new Error('No authorized workspace directory selected.');
-  }
-  if (typeof relativePath !== 'string' || relativePath.includes('\0')) {
-    throw new Error('Invalid workspace path.');
-  }
-  const cleanRel = relativePath.replace(/^\/+/, '');
-  const resolved = path.resolve(authorizedBaseDir, cleanRel);
-  if (!isPathInside(authorizedBaseDir, resolved)) {
-    throw new Error('Access denied: path escapes authorized workspace directory.');
-  }
-  return resolved;
-}
-
-function isPathInside(basePath: string, candidatePath: string): boolean {
-  const relativePath = path.relative(basePath, candidatePath);
-  return (
-    relativePath === '' ||
-    (!path.isAbsolute(relativePath) &&
-      relativePath !== '..' &&
-      !relativePath.startsWith(`..${path.sep}`))
-  );
-}
-
-async function resolveExistingConfinedPath(
-  relativePath: string,
-  allowWorkspaceRoot = false,
-): Promise<string> {
-  const target = resolveConfinedPath(relativePath);
-  if (target === authorizedBaseDir) {
-    if (allowWorkspaceRoot) return target;
-    throw new Error('Access denied: workspace root cannot be modified.');
-  }
-  const realTarget = await fs.promises.realpath(target);
-  if (!isPathInside(authorizedBaseDir!, realTarget)) {
-    throw new Error('Access denied: path escapes authorized workspace directory.');
-  }
-  return realTarget;
-}
-
-async function ensureConfinedParent(relativePath: string): Promise<string> {
-  const target = resolveConfinedPath(relativePath);
-  if (target === authorizedBaseDir) {
-    throw new Error('Access denied: workspace root cannot be overwritten.');
-  }
-
-  const baseDir = authorizedBaseDir!;
-  const relativeParent = path.relative(baseDir, path.dirname(target));
-  let currentDir = baseDir;
-  for (const segment of relativeParent.split(path.sep).filter(Boolean)) {
-    const nextDir = path.join(currentDir, segment);
-    try {
-      const stat = await fs.promises.lstat(nextDir);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new Error('Access denied: workspace path contains a non-directory link.');
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      try {
-        await fs.promises.mkdir(nextDir);
-      } catch (mkdirError) {
-        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
-      }
-    }
-
-    const realDir = await fs.promises.realpath(nextDir);
-    if (!isPathInside(baseDir, realDir)) {
-      throw new Error('Access denied: path escapes authorized workspace directory.');
-    }
-    currentDir = realDir;
-  }
-
+async function readGeminiKey(): Promise<string | undefined> {
   try {
-    const stat = await fs.promises.lstat(target);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error('The target path is not a regular file.');
-    }
+    const encrypted = await fs.promises.readFile(getGeminiKeyPath());
+    assertSecureStorageAvailable();
+    return safeStorage.decryptString(encrypted);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
-  return target;
+}
+
+async function importDirectory(root: string) {
+  const files: Array<{ name: string; data: Uint8Array; modifiedAt: number }> = [];
+  let remainingBytes = 64 * 1024 * 1024;
+  let remainingEntries = 2000;
+  async function visit(directory: string, depth: number): Promise<void> {
+    if (depth > 16) throw new Error('Folder exceeds the import depth limit.');
+    if (await fs.promises.realpath(directory) !== directory) {
+      throw new Error('Folder changed during import.');
+    }
+    const entries = await fs.promises.opendir(directory);
+    for await (const entry of entries) {
+      if (--remainingEntries < 0) throw new Error('Folder exceeds the import entry limit.');
+      const candidate = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await visit(candidate, depth + 1);
+      } else if (entry.isFile()) {
+        const before = await fs.promises.lstat(candidate);
+        if (!before.isFile() || before.nlink !== 1 ||
+            await fs.promises.realpath(candidate) !== candidate) {
+          throw new Error('File changed during import or is linked.');
+        }
+        const file = await fs.promises.open(candidate, 'r');
+        try {
+          const stat = await file.stat();
+          const current = await fs.promises.lstat(candidate);
+          if (!stat.isFile() || stat.nlink !== 1 || !current.isFile() ||
+              stat.dev !== before.dev || stat.ino !== before.ino ||
+              stat.dev !== current.dev || stat.ino !== current.ino ||
+              await fs.promises.realpath(candidate) !== candidate) {
+            throw new Error('File changed during import.');
+          }
+          if (stat.size > Math.min(16 * 1024 * 1024, remainingBytes)) {
+            throw new Error('Folder exceeds the import size limit.');
+          }
+          const data = Buffer.alloc(stat.size);
+          const { bytesRead } = await file.read(data, 0, data.length, 0);
+          if (bytesRead !== stat.size || (await file.stat()).size !== stat.size) {
+            throw new Error('File size changed during import.');
+          }
+          remainingBytes -= bytesRead;
+          files.push({
+            name: path.relative(root, candidate).split(path.sep).join('/'),
+            data: new Uint8Array(data),
+            modifiedAt: stat.mtimeMs,
+          });
+        } finally {
+          await file.close();
+        }
+      }
+    }
+  }
+  await visit(root, 0);
+  return files;
+}
+
+async function publishGeminiKey(key: string | null): Promise<void> {
+  const child = serverProcess;
+  if (!child?.connected) throw new Error('Local API connection is unavailable.');
+  await new Promise<void>((resolve, reject) => {
+    child.send({ type: 'gemini-credential', key }, (error) => error ? reject(error) : resolve());
+  });
 }
 
 function startProductionServer(): Promise<string> {
@@ -130,12 +124,15 @@ function startProductionServer(): Promise<string> {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
+      VAULTFILER_DESKTOP: '1',
+      VAULTFILER_API_TOKEN: apiToken,
+      GEMINI_API_KEY: undefined,
       PORT: PERSISTENT_APP_PORT,
       VAULTFILER_ROOT_DIR: rootDir,
       VAULTFILER_DIST_DIR: distDir,
       VAULTFILER_SYNC_DIR: syncDir,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   });
   serverProcess = child;
@@ -208,8 +205,9 @@ function startProductionServer(): Promise<string> {
 }
 
 function createWindow(appUrl?: string): void {
-  const startUrl = appUrl || process.env.ELECTRON_START_URL;
-  const allowedOrigin = new URL(startUrl || 'http://127.0.0.1:3000').origin;
+  if (!appUrl) return;
+  const allowedOrigin = new URL(appUrl).origin;
+  trustedOrigin = allowedOrigin;
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -226,127 +224,111 @@ function createWindow(appUrl?: string): void {
     },
   });
 
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (new URL(url).origin !== new URL(allowedOrigin).origin) {
-      event.preventDefault();
+  const contents = mainWindow.webContents;
+  const preventOutsideNavigation = (event: Electron.Event, url: string) => {
+    if (new URL(url).origin !== allowedOrigin) event.preventDefault();
+  };
+  contents.on('will-navigate', preventOutsideNavigation);
+  contents.on('will-redirect', preventOutsideNavigation);
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  contents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  contents.session.setPermissionCheckHandler(() => false);
+  contents.session.webRequest.onBeforeSendHeaders({ urls: [`${allowedOrigin}/api/*`] }, (details, callback) => {
+    const headers = details.requestHeaders;
+    for (const name of Object.keys(headers)) {
+      if (/^x-vaultfiler-token$/i.test(name)) delete headers[name];
     }
-  });
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
-      void shell.openExternal(url);
+    const frame = details.frame;
+    if (contents.isDestroyed() || details.webContentsId !== contents.id || !frame ||
+        frame !== contents.mainFrame || new URL(frame.url).origin !== allowedOrigin) {
+      callback({ requestHeaders: headers });
+      return;
     }
-    return { action: 'deny' };
+    const requestUrl = new URL(details.url);
+    if (requestUrl.origin !== allowedOrigin || !requestUrl.pathname.startsWith('/api/')) {
+      callback({ requestHeaders: headers });
+      return;
+    }
+    headers['X-VaultFiler-Token'] = apiToken;
+    callback({ requestHeaders: headers });
   });
-
-  if (startUrl) {
-    void mainWindow.loadURL(startUrl);
-  } else {
-    void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
-  }
+  void mainWindow.loadURL(appUrl);
 }
 
 app.whenReady().then(() => {
-  ipcMain.handle('secrets:getGeminiApiKey', async (event) => {
-    assertTrustedSecretRequest(event);
-    if (!fs.existsSync(getGeminiKeyPath())) return null;
-    assertSecureStorageAvailable();
-    const encrypted = await fs.promises.readFile(getGeminiKeyPath());
-    return safeStorage.decryptString(encrypted);
+  ipcMain.handle('secrets:hasGeminiApiKey', async (event) => {
+    assertTrustedFrame(event);
+    return Boolean(await readGeminiKey());
   });
 
-  ipcMain.handle('secrets:saveGeminiApiKey', async (event, value: unknown) => {
-    assertTrustedSecretRequest(event);
-    if (typeof value !== 'string' || value.trim().length < 20 || value.trim().length > 512) {
-      throw new Error('Enter a valid Gemini API key (20-512 characters).');
+  ipcMain.handle('secrets:saveGeminiApiKey', async (event) => {
+    assertTrustedFrame(event);
+    if (!mainWindow) return false;
+    const decision = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      title: 'Save Gemini API key',
+      message: 'Save the Gemini API key from your clipboard?',
+      detail: 'VaultFiler will read the clipboard and save the key using encrypted operating-system storage.',
+      buttons: ['Cancel', 'Save key'],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (decision.response !== 1) return false;
+    assertTrustedFrame(event);
+    const key = (await clipboard.readText()).trim();
+    assertTrustedFrame(event);
+    if (key.length < 20 || key.length > 512 || !/^[!-~]+$/.test(key)) {
+      throw new Error('Copy a valid Gemini API key (20-512 characters) first.');
     }
     assertSecureStorageAvailable();
     const keyPath = getGeminiKeyPath();
-    const tempPath = `${keyPath}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tempPath, safeStorage.encryptString(value.trim()), { mode: 0o600 });
-    await fs.promises.rename(tempPath, keyPath);
+    const tempPath = `${keyPath}.${randomBytes(12).toString('hex')}.tmp`;
+    try {
+      await fs.promises.writeFile(tempPath, safeStorage.encryptString(key), { mode: 0o600, flag: 'wx' });
+      await fs.promises.rename(tempPath, keyPath);
+      await publishGeminiKey(key);
+      return true;
+    } finally {
+      await fs.promises.rm(tempPath, { force: true });
+    }
   });
 
   ipcMain.handle('secrets:clearGeminiApiKey', async (event) => {
-    assertTrustedSecretRequest(event);
+    assertTrustedFrame(event);
     await fs.promises.rm(getGeminiKeyPath(), { force: true });
+    await publishGeminiKey(null);
   });
 
-  ipcMain.handle('vault:getSystemInfo', () => ({
-    platform: process.platform,
-    arch: process.arch,
-    electronVersion: process.versions.electron,
-    hostname: os.hostname(),
-    authorizedBaseDir,
-  }));
-
-  ipcMain.handle('vault:selectDirectory', async () => {
-    if (!mainWindow) return null;
-    const result = await dialog.showOpenDialog(mainWindow, {
-      properties: ['openDirectory', 'createDirectory'],
-      title: 'Select Local VaultFiler Workspace Directory',
-    });
-    if (result.canceled || result.filePaths.length === 0) {
-      return null;
-    }
-    authorizedBaseDir = await fs.promises.realpath(path.resolve(result.filePaths[0]));
-    return authorizedBaseDir;
-  });
-
-  ipcMain.handle('vault:listDirectory', async (_event, relativeDir = '') => {
-    const targetDir = await resolveExistingConfinedPath(relativeDir, true);
-    const entries = await fs.promises.readdir(targetDir, { withFileTypes: true });
-    const results = await Promise.all(
-      entries.map(async (entry) => {
-        if (!entry.isDirectory() && !entry.isFile()) return null;
-        const entryPath = path.join(targetDir, entry.name);
-        const stat = await fs.promises.lstat(entryPath);
-        if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) return null;
-        return {
-          name: entry.name,
-          isDirectory: stat.isDirectory(),
-          size: stat.size,
-          modifiedAt: stat.mtimeMs,
-        };
-      }),
-    );
-    return results.filter((entry) => entry !== null);
-  });
-
-  ipcMain.handle('vault:readFile', async (_event, relativePath: string) => {
-    const target = await resolveExistingConfinedPath(relativePath);
-    const stat = await fs.promises.lstat(target);
-    if (!stat.isFile()) throw new Error('The selected path is not a file.');
-    const buf = await fs.promises.readFile(target);
-    return new Uint8Array(buf);
-  });
-
-  ipcMain.handle('vault:writeFile', async (_event, relativePath: string, data: Uint8Array) => {
-    const target = await ensureConfinedParent(relativePath);
-    const tempPath = `${target}.${process.pid}.${Date.now()}.tmp`;
-    await fs.promises.writeFile(tempPath, Buffer.from(data), { mode: 0o600 });
-    await fs.promises.rename(tempPath, target);
-    return true;
-  });
-
-  ipcMain.handle('vault:deleteFile', async (_event, relativePath: string) => {
-    const target = await resolveExistingConfinedPath(relativePath);
-    await fs.promises.rm(target, { recursive: true, force: true });
-    return true;
-  });
-
-  if (app.isPackaged) {
-    void startProductionServer()
-      .then((serverUrl) => {
-        productionServerUrl = serverUrl;
-        createWindow(serverUrl);
-      })
-      .catch((error) => {
-        dialog.showErrorBox('VaultFiler failed to start', String(error));
-        app.quit();
+  ipcMain.handle('vault:importDirectory', async (event) => {
+    assertTrustedFrame(event);
+    if (!mainWindow || importing) throw new Error('Directory import is already active.');
+    importing = true;
+    try {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        properties: ['openDirectory'],
+        title: 'Import files from a local folder',
       });
-  } else {
-    createWindow();
-  }
+      if (result.canceled || !result.filePaths[0]) return [];
+      assertTrustedFrame(event);
+      const files = await importDirectory(await fs.promises.realpath(result.filePaths[0]));
+      assertTrustedFrame(event);
+      return files;
+    } finally {
+      importing = false;
+    }
+  });
+
+  void startProductionServer()
+    .then(async (serverUrl) => {
+      const key = await readGeminiKey().catch(() => undefined);
+      if (key) await publishGeminiKey(key);
+      productionServerUrl = serverUrl;
+      createWindow(serverUrl);
+    })
+    .catch((error) => {
+      dialog.showErrorBox('VaultFiler failed to start', String(error));
+      app.quit();
+    });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

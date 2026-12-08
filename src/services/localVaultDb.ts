@@ -10,7 +10,7 @@ import {
 } from '../types/vault';
 
 const DB_NAME = 'vaultfiler_local_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_FILES = 'files';
 const STORE_FOLDERS = 'folders';
@@ -36,10 +36,16 @@ export const DEFAULT_SYNC_CONFIG: SyncConfig = {
   lastSyncAt: null,
 };
 
+export function protectFileIndex(file: VaultFile): VaultFile {
+  if (file.encryptionStatus !== 'encrypted') return file;
+  const { ocrText, ocrConfidence, ocrIndexedAt, textExcerpt, ...protectedFile } = file;
+  return protectedFile;
+}
+
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_FILES)) {
         db.createObjectStore(STORE_FILES, { keyPath: 'id' });
@@ -56,8 +62,21 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_SYNC_QUEUE)) {
         db.createObjectStore(STORE_SYNC_QUEUE, { keyPath: 'id' });
       }
+      if (event.oldVersion === 1) {
+        const cursorRequest = req.transaction!.objectStore(STORE_FILES).openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          const file = cursor.value as VaultFile;
+          if (file.encryptionStatus === 'encrypted') cursor.update(protectFileIndex(file));
+          cursor.continue();
+        };
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      req.result.onversionchange = () => req.result.close();
+      resolve(req.result);
+    };
     req.onerror = () => reject(req.error);
   });
 }
@@ -68,6 +87,8 @@ async function getAll<T>(storeName: string): Promise<T[]> {
     const tx = db.transaction(storeName, 'readonly');
     const store = tx.objectStore(storeName);
     const req = store.getAll();
+    tx.oncomplete = () => db.close();
+    tx.onabort = () => db.close();
     req.onsuccess = () => resolve((req.result as T[]) || []);
     req.onerror = () => reject(req.error);
   });
@@ -79,6 +100,8 @@ async function getOne<T>(storeName: string, key: string): Promise<T | undefined>
     const tx = db.transaction(storeName, 'readonly');
     const store = tx.objectStore(storeName);
     const req = store.get(key);
+    tx.oncomplete = () => db.close();
+    tx.onabort = () => db.close();
     req.onsuccess = () => resolve(req.result as T | undefined);
     req.onerror = () => reject(req.error);
   });
@@ -90,7 +113,8 @@ async function putOne<T>(storeName: string, value: T): Promise<void> {
     const tx = db.transaction(storeName, 'readwrite');
     const store = tx.objectStore(storeName);
     const req = store.put(value);
-    req.onsuccess = () => resolve();
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Transaction aborted.')); };
     req.onerror = () => reject(req.error);
   });
 }
@@ -101,7 +125,8 @@ async function deleteOne(storeName: string, key: string): Promise<void> {
     const tx = db.transaction(storeName, 'readwrite');
     const store = tx.objectStore(storeName);
     const req = store.delete(key);
-    req.onsuccess = () => resolve();
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Transaction aborted.')); };
     req.onerror = () => reject(req.error);
   });
 }
@@ -112,12 +137,70 @@ export const localVaultDb = {
   },
 
   async saveFile(file: VaultFile): Promise<void> {
-    await putOne(STORE_FILES, file);
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_FILES, 'readwrite');
+      const files = tx.objectStore(STORE_FILES);
+      const current = files.get(file.id);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('File encryption state changed.')); };
+      current.onsuccess = () => {
+        const stored = current.result as VaultFile | undefined;
+        if (stored && (stored.encryptionStatus !== file.encryptionStatus ||
+            stored.cryptoMeta?.salt !== file.cryptoMeta?.salt ||
+            stored.cryptoMeta?.iv !== file.cryptoMeta?.iv)) {
+          tx.abort();
+          return;
+        }
+        files.put(protectFileIndex(file));
+      };
+    });
+  },
+
+  async saveFileWithBlob(file: VaultFile, data: ArrayBuffer, expected?: VaultFile | null): Promise<void> {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_FILES, STORE_BLOBS], 'readwrite');
+      const files = tx.objectStore(STORE_FILES);
+      const blobs = tx.objectStore(STORE_BLOBS);
+      const write = () => {
+        files.put(protectFileIndex(file));
+        blobs.put({ id: file.id, data } satisfies VaultBlobRecord);
+      };
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('File changed during the operation.')); };
+      if (expected === undefined) {
+        write();
+        return;
+      }
+      const current = files.get(file.id);
+      current.onsuccess = () => {
+        const stored = current.result as VaultFile | undefined;
+        const matches = expected === null
+          ? !stored
+          : stored && stored.updatedAt === expected.updatedAt &&
+            stored.syncVersion === expected.syncVersion &&
+            stored.encryptionStatus === expected.encryptionStatus &&
+            stored.cryptoMeta?.salt === expected.cryptoMeta?.salt &&
+            stored.cryptoMeta?.iv === expected.cryptoMeta?.iv;
+        if (!matches) {
+          tx.abort();
+          return;
+        }
+        write();
+      };
+    });
   },
 
   async deleteFileRecord(id: string): Promise<void> {
-    await deleteOne(STORE_FILES, id);
-    await deleteOne(STORE_BLOBS, id);
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_FILES, STORE_BLOBS], 'readwrite');
+      tx.objectStore(STORE_FILES).delete(id);
+      tx.objectStore(STORE_BLOBS).delete(id);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('File deletion aborted.')); };
+    });
   },
 
   async getBlob(id: string): Promise<ArrayBuffer | null> {

@@ -8,7 +8,7 @@ interface CustomizeModalProps {
   onUpdate: (next: UISettings) => void;
   hasGeminiApiKey: boolean;
   secureKeyStorage: boolean;
-  onSaveGeminiApiKey: (apiKey: string) => Promise<void>;
+  onSaveGeminiApiKey: () => Promise<void>;
   onRemoveGeminiApiKey: () => Promise<void>;
   onClose: () => void;
 }
@@ -23,13 +23,11 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   onRemoveGeminiApiKey,
   onClose,
 }) => {
-  const [apiKeyInput, setApiKeyInput] = useState('');
   const [secretBusy, setSecretBusy] = useState(false);
   const [secretError, setSecretError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
-      setApiKeyInput('');
       setSecretError(null);
     }
   }, [open]);
@@ -185,31 +183,15 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               <h3>Secrets</h3>
             </div>
             <p className="text-slate-600 dark:text-slate-400">
-              Add your own Google Gemini API key to enable the AI assistant. It is sent through the
-              local VaultFiler server to Google only when you use chat.
+              {secureKeyStorage
+                ? 'Copy your Google Gemini API key and use the button below to save it in encrypted operating-system storage.'
+                : 'Configure Gemini in the local server environment to enable chat.'}
             </p>
-            <label htmlFor="gemini-api-key" className="block font-medium text-slate-700 dark:text-slate-300">
-              Gemini API key
-            </label>
-            <input
-              id="gemini-api-key"
-              type="password"
-              value={apiKeyInput}
-              onChange={(event) => setApiKeyInput(event.target.value)}
-              autoComplete="new-password"
-              maxLength={512}
-              placeholder={hasGeminiApiKey ? 'Saved key (enter a new key to replace)' : 'Paste your API key'}
-              className="w-full px-3 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-            />
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {hasGeminiApiKey
-                ? secureKeyStorage
-                  ? 'A key is saved in encrypted operating-system storage.'
-                  : 'A key is active for this app session only; it is not saved to disk.'
-                : 'No API key configured.'}
-            </p>
+            {hasGeminiApiKey && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">A Gemini key is configured.</p>
+            )}
             {secretError && <p role="alert" className="text-red-600 dark:text-red-400">{secretError}</p>}
-            <div className="flex justify-end gap-2">
+            {secureKeyStorage && <div className="flex justify-end gap-2">
               {hasGeminiApiKey && (
                 <button
                   type="button"
@@ -229,20 +211,19 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               )}
               <button
                 type="button"
-                disabled={secretBusy || apiKeyInput.trim().length < 20}
+                disabled={secretBusy}
                 onClick={() => {
                   setSecretBusy(true);
                   setSecretError(null);
-                  void onSaveGeminiApiKey(apiKeyInput)
-                    .then(() => setApiKeyInput(''))
+                  void onSaveGeminiApiKey()
                     .catch((error: unknown) => setSecretError(error instanceof Error ? error.message : 'Unable to save API key.'))
                     .finally(() => setSecretBusy(false));
                 }}
                 className="px-3 py-1.5 font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 disabled:opacity-50 cursor-pointer"
               >
-                {secretBusy ? 'Saving…' : hasGeminiApiKey ? 'Replace key' : 'Save key'}
+                {secretBusy ? 'Saving…' : hasGeminiApiKey ? 'Replace from clipboard' : 'Save from clipboard'}
               </button>
-            </div>
+            </div>}
           </section>
         </div>
 

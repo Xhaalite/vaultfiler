@@ -6,7 +6,7 @@ interface PassphraseModalProps {
   open: boolean;
   hasCanary: boolean;
   onClose: () => void;
-  onSubmitPassphrase: (passphrase: string, isNewOrReset: boolean) => Promise<boolean>;
+  onSubmitPassphrase: (passphrase: string) => Promise<boolean>;
 }
 
 export const PassphraseModal: React.FC<PassphraseModalProps> = ({
@@ -17,13 +17,12 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
 }) => {
   const [passphrase, setPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
-  const [resetMode, setResetMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   if (!open) return null;
 
-  const isCreating = !hasCanary || resetMode;
+  const isCreating = !hasCanary;
   const strength = evaluatePassphraseStrength(passphrase);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -41,15 +40,16 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
 
     setSubmitting(true);
     try {
-      const ok = await onSubmitPassphrase(passphrase, isCreating);
+      const ok = await onSubmitPassphrase(passphrase);
       if (!ok) {
         setError('Incorrect master passphrase for this vault.');
         return;
       }
       setPassphrase('');
       setConfirmPassphrase('');
-      setResetMode(false);
       onClose();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Unable to unlock the vault.');
     } finally {
       setSubmitting(false);
     }
@@ -77,7 +77,7 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
         <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
           <p className="text-xs text-slate-600 dark:text-slate-400">
             {isCreating
-              ? 'Your passphrase derives an AES-256-GCM key locally via PBKDF2-SHA256 (310,000 iterations). It is never written to disk or sent to any server.'
+              ? 'Your passphrase derives an AES-256-GCM key locally via PBKDF2-SHA256. It is never written to disk or sent to any server.'
               : 'Enter your master passphrase to unlock AES-256-GCM encryption, decryption, and encrypted cloud sync in memory.'}
           </p>
 
@@ -123,21 +123,7 @@ export const PassphraseModal: React.FC<PassphraseModalProps> = ({
           )}
 
           <div className="flex items-center justify-between pt-2">
-            {hasCanary ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setResetMode((v) => !v);
-                  setError(null);
-                }}
-                className="text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
-              >
-                {resetMode ? 'Back to Unlock' : 'Create New Key'}
-              </button>
-            ) : (
-              <span />
-            )}
-
+            <span />
             <div className="flex items-center gap-2">
               <button
                 type="button"

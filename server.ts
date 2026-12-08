@@ -1,9 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import dotenv from 'dotenv';
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { ASSISTANT_SYSTEM_INSTRUCTION, untrustedDocumentText } from './src/services/assistantContext.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,9 +16,12 @@ const DIST_DIR = process.env.VAULTFILER_DIST_DIR
   ? path.resolve(process.env.VAULTFILER_DIST_DIR)
   : path.resolve(ROOT_DIR, 'dist');
 
-dotenv.config({
-  path: [path.resolve(ROOT_DIR, '.env.local'), path.resolve(ROOT_DIR, '.env')],
-});
+const DESKTOP_MODE = process.env.VAULTFILER_DESKTOP === '1';
+if (!DESKTOP_MODE) {
+  dotenv.config({
+    path: [path.resolve(ROOT_DIR, '.env.local'), path.resolve(ROOT_DIR, '.env')],
+  });
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const SYNC_ROOT = process.env.VAULTFILER_SYNC_DIR
@@ -27,8 +32,13 @@ const SAFE_WORKSPACE_ID = /^[a-zA-Z0-9_-]{8,64}$/;
 const SAFE_ITEM_ID = /^[a-zA-Z0-9_-]{4,80}$/;
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const SERVER_READY_PREFIX = 'VAULTFILER_READY:';
+const MAX_WORKSPACES = 32;
+const MAX_WORKSPACE_RECORDS = 2000;
+const MAX_WORKSPACE_BYTES = 256 * 1024 * 1024;
 
 interface EncryptedSyncEnvelope {
+  format?: 2;
+  metadataSalt?: string;
   id: string;
   version: number;
   updatedAt: number;
@@ -47,6 +57,18 @@ function ensureSyncRoot(): void {
   }
 }
 
+function isSafeSyncPath(target: string, kind: 'directory' | 'file'): boolean {
+  try {
+    const stat = fs.lstatSync(target);
+    return !stat.isSymbolicLink() && (kind === 'directory'
+      ? stat.isDirectory()
+      : stat.isFile() && stat.nlink === 1);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+}
+
 function resolveWorkspaceDir(workspaceId: string): string | null {
   if (!SAFE_WORKSPACE_ID.test(workspaceId)) {
     return null;
@@ -55,7 +77,27 @@ function resolveWorkspaceDir(workspaceId: string): string | null {
   if (!resolved.startsWith(SYNC_ROOT + path.sep)) {
     return null;
   }
-  return resolved;
+  return isSafeSyncPath(resolved, 'directory') ? resolved : null;
+}
+
+function ensureWorkspace(directory: string): boolean {
+  if (fs.existsSync(directory)) return true;
+  const count = fs.readdirSync(SYNC_ROOT, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && SAFE_WORKSPACE_ID.test(entry.name)).length;
+  if (count >= MAX_WORKSPACES) return false;
+  fs.mkdirSync(directory, { mode: 0o700 });
+  return true;
+}
+
+function workspaceUsage(directory: string, replacing: string) {
+  let count = 0;
+  let bytes = 0;
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.enc.json') || entry.name === replacing) continue;
+    count++;
+    bytes += fs.lstatSync(path.join(directory, entry.name)).size;
+  }
+  return { count, bytes };
 }
 
 function resolveItemPath(workspaceId: string, itemId: string): string | null {
@@ -67,7 +109,7 @@ function resolveItemPath(workspaceId: string, itemId: string): string | null {
   if (!resolved.startsWith(workspaceDir + path.sep)) {
     return null;
   }
-  return resolved;
+  return isSafeSyncPath(resolved, 'file') ? resolved : null;
 }
 
 function isValidEnvelope(body: unknown): body is EncryptedSyncEnvelope {
@@ -79,12 +121,15 @@ function isValidEnvelope(body: unknown): body is EncryptedSyncEnvelope {
     value.length <= maxLength &&
     /^[A-Za-z0-9+/]*={0,2}$/.test(value);
   return (
+    (obj.format === undefined ? obj.metadataSalt === undefined :
+      obj.format === 2 && isBase64(obj.metadataSalt, 24)) &&
     typeof obj.id === 'string' &&
     SAFE_ITEM_ID.test(obj.id) &&
     typeof obj.version === 'number' &&
-    Number.isFinite(obj.version) &&
+    Number.isSafeInteger(obj.version) && obj.version >= 1 &&
     typeof obj.updatedAt === 'number' &&
-    Number.isFinite(obj.updatedAt) &&
+    Number.isSafeInteger(obj.updatedAt) && obj.updatedAt >= 0 &&
+    (obj.deleted === undefined || typeof obj.deleted === 'boolean') &&
     typeof obj.checksum === 'string' &&
     /^[a-f0-9]{64}$/.test(obj.checksum) &&
     isBase64(obj.iv, 128) &&
@@ -145,6 +190,7 @@ function getGeminiFailure(error: unknown): {
 
 async function startServer(): Promise<void> {
   ensureSyncRoot();
+  if (!isSafeSyncPath(SYNC_ROOT, 'directory')) throw new Error('Invalid sync storage root.');
 
   const app = express();
   app.disable('x-powered-by');
@@ -167,7 +213,60 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.use(express.json({ limit: '32mb' }));
+  const apiToken = process.env.VAULTFILER_API_TOKEN;
+  const desktop = DESKTOP_MODE;
+  function acceptsToken(value: string | undefined): boolean {
+    if (!apiToken || apiToken.length < 32 || !value) return false;
+    const expected = Buffer.from(apiToken);
+    const supplied = Buffer.from(value);
+    return expected.length === supplied.length && timingSafeEqual(expected, supplied);
+  }
+
+  // A fixed loopback Host prevents a rebinding hostname from becoming an app origin.
+  app.use((req, res, next) => {
+    if (!/^127\.0\.0\.1(?::[0-9]+)?$/.test(req.headers.host || '')) {
+      res.sendStatus(403);
+      return;
+    }
+    if (req.path === '/api/sync/health') {
+      next();
+      return;
+    }
+    if (!desktop && apiToken) {
+      const header = req.get('authorization') || '';
+      const basic = header.startsWith('Basic ')
+        ? Buffer.from(header.slice(6), 'base64').toString('utf8')
+        : '';
+      if (basic.startsWith('vaultfiler:') && acceptsToken(basic.slice(11))) {
+        const origin = req.get('origin');
+        if (origin && origin !== `http://${req.headers.host}`) {
+          res.sendStatus(403);
+          return;
+        }
+        next();
+        return;
+      }
+      res.setHeader('WWW-Authenticate', 'Basic realm="VaultFiler"');
+      res.sendStatus(401);
+      return;
+    }
+    const origin = req.get('origin');
+    if (origin && origin !== `http://${req.headers.host}`) {
+      res.sendStatus(403);
+      return;
+    }
+    if (!req.path.toLowerCase().startsWith('/api/')) {
+      next();
+      return;
+    }
+    if (!desktop || !acceptsToken(req.get('x-vaultfiler-token'))) {
+      res.sendStatus(401);
+      return;
+    }
+    next();
+  });
+  app.use('/api/sync', express.json({ limit: '32mb' }));
+  app.use('/api/ai', express.json({ limit: '64kb' }));
 
   // Zero-knowledge sync health endpoint
   app.get('/api/sync/health', (_req: Request, res: Response) => {
@@ -189,12 +288,12 @@ async function startServer(): Promise<void> {
       });
       return;
     }
-    if (!fs.existsSync(workspaceDir)) {
-      fs.mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
+    if (!ensureWorkspace(workspaceDir)) {
+      res.status(507).json({ error: 'Sync workspace limit reached.' });
+      return;
     }
-    const entries = fs
-      .readdirSync(workspaceDir)
-      .filter((f) => f.endsWith('.enc.json'));
+    const entries = fs.readdirSync(workspaceDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.enc.json'));
     res.json({
       ok: true,
       workspaceId,
@@ -215,10 +314,11 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const files = fs
-      .readdirSync(workspaceDir)
-      .filter((f) => f.endsWith('.enc.json'));
+    const files = fs.readdirSync(workspaceDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.enc.json'))
+      .map((entry) => entry.name);
     const items: Array<{
+      format?: 2;
       id: string;
       version: number;
       updatedAt: number;
@@ -229,11 +329,12 @@ async function startServer(): Promise<void> {
 
     for (const file of files) {
       const fullPath = path.resolve(workspaceDir, file);
-      if (!fullPath.startsWith(workspaceDir + path.sep)) continue;
+      if (!fullPath.startsWith(workspaceDir + path.sep) || !isSafeSyncPath(fullPath, 'file')) continue;
       try {
         const raw = fs.readFileSync(fullPath, 'utf-8');
         const parsed = JSON.parse(raw) as EncryptedSyncEnvelope;
         items.push({
+          ...(parsed.format === 2 ? { format: 2 as const } : {}),
           id: parsed.id,
           version: parsed.version,
           updatedAt: parsed.updatedAt,
@@ -296,11 +397,13 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (!fs.existsSync(workspaceDir)) {
-        fs.mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
+      if (!ensureWorkspace(workspaceDir)) {
+        res.status(507).json({ error: 'Sync workspace limit reached.' });
+        return;
       }
 
       const payload: EncryptedSyncEnvelope = {
+        ...(req.body.format === 2 ? { format: 2, metadataSalt: req.body.metadataSalt } : {}),
         id: req.body.id,
         version: req.body.version,
         updatedAt: req.body.updatedAt,
@@ -313,12 +416,20 @@ async function startServer(): Promise<void> {
         ...(req.body.ciphertext ? { ciphertext: req.body.ciphertext } : {}),
       };
 
-      const tempPath = `${itemPath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tempPath, JSON.stringify(payload), {
-        encoding: 'utf-8',
-        mode: 0o600,
-      });
-      fs.renameSync(tempPath, itemPath);
+      const serialized = JSON.stringify(payload);
+      const usage = workspaceUsage(workspaceDir, path.basename(itemPath));
+      if (usage.count >= MAX_WORKSPACE_RECORDS ||
+          usage.bytes + Buffer.byteLength(serialized) > MAX_WORKSPACE_BYTES) {
+        res.status(507).json({ error: 'Sync workspace storage limit reached.' });
+        return;
+      }
+      const tempPath = `${itemPath}.${randomBytes(12).toString('hex')}.tmp`;
+      try {
+        fs.writeFileSync(tempPath, serialized, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+        fs.renameSync(tempPath, itemPath);
+      } finally {
+        fs.rmSync(tempPath, { force: true });
+      }
       res.json({
         ok: true,
         id: payload.id,
@@ -348,29 +459,31 @@ async function startServer(): Promise<void> {
     },
   );
 
+  let desktopGeminiKey: string | undefined;
+  if (desktop && process.send) {
+    process.on('message', (value: unknown) => {
+      if (!value || typeof value !== 'object' || !('type' in value) ||
+          value.type !== 'gemini-credential' || !('key' in value)) return;
+      if (value.key === null) desktopGeminiKey = undefined;
+      if (typeof value.key === 'string') desktopGeminiKey = value.key;
+    });
+  }
+  const getGeminiKey = () => desktop ? desktopGeminiKey : process.env.GEMINI_API_KEY;
+  let activeChats = 0;
+  let chatRequests = 0;
+  let chatWindowStarted = Date.now();
+  app.get('/api/ai/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ configured: Boolean(getGeminiKey()) });
+  });
+
   // Server-side Gemini AI Assistant endpoint (SSE streaming)
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
     const body = req.body as {
-      apiKey?: unknown;
       messages?: Array<{ role?: unknown; text?: unknown }>;
-      workspaceContext?: {
-        totalFiles?: unknown;
-        encryptedCount?: unknown;
-        folders?: unknown;
-        files?: unknown;
-        focusedFile?: unknown;
-      };
+      workspaceContext?: { name?: unknown; excerpt?: unknown };
     };
-
-    if (
-    body?.apiKey !== undefined &&
-    (typeof body.apiKey !== 'string' || body.apiKey.trim().length < 20 || body.apiKey.trim().length > 512)
-    ) {
-    res.status(400).json({ error: 'Gemini API key must be between 20 and 512 characters.' });
-    return;
-    }
-    const apiKey =
-    typeof body?.apiKey === 'string' ? body.apiKey.trim() : process.env.GEMINI_API_KEY;
+    const apiKey = getGeminiKey();
     if (!apiKey) {
     res.status(503).json({
       error: 'Gemini API key is not configured. Add your key in Settings > Secrets.',
@@ -404,87 +517,23 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    let contextBlock = 'No workspace metadata shared for this turn.';
-    if (body.workspaceContext && typeof body.workspaceContext === 'object') {
-      const ctx = body.workspaceContext;
-      const safeFolders = Array.isArray(ctx.folders)
-        ? ctx.folders.slice(0, 40).map((f) => String(f).slice(0, 80))
-        : [];
-      const safeFiles = Array.isArray(ctx.files)
-        ? ctx.files
-            .slice(0, 80)
-            .map((f) => {
-              if (!f || typeof f !== 'object') return null;
-              const rec = f as Record<string, unknown>;
-              return {
-                name: String(rec.name || '').slice(0, 120),
-                folder: String(rec.folder || 'Root').slice(0, 80),
-                category: String(rec.category || '').slice(0, 24),
-                sizeBytes: typeof rec.size === 'number' ? rec.size : 0,
-                tags: Array.isArray(rec.tags)
-                  ? rec.tags.slice(0, 10).map((t) => String(t).slice(0, 40))
-                  : [],
-                encrypted: Boolean(rec.encrypted),
-                excerpt:
-                  !rec.encrypted && typeof rec.excerpt === 'string'
-                    ? rec.excerpt.slice(0, 600)
-                    : undefined,
-              };
-            })
-            .filter(Boolean)
-        : [];
-
-      const safeFocused =
-        ctx.focusedFile && typeof ctx.focusedFile === 'object'
-          ? (() => {
-              const f = ctx.focusedFile as Record<string, unknown>;
-              const encrypted = Boolean(f.encrypted);
-              return {
-                name: String(f.name || '').slice(0, 120),
-                category: String(f.category || '').slice(0, 24),
-                tags: Array.isArray(f.tags)
-                  ? f.tags.slice(0, 10).map((t) => String(t).slice(0, 40))
-                  : [],
-                encrypted,
-                excerpt:
-                  !encrypted && typeof f.excerpt === 'string'
-                    ? f.excerpt.slice(0, 2400)
-                    : encrypted
-                      ? '[AES-256-GCM Encrypted locally — content withheld for zero-knowledge privacy]'
-                      : undefined,
-              };
-            })()
-          : null;
-
-      contextBlock = JSON.stringify(
-        {
-          totalFiles:
-            typeof ctx.totalFiles === 'number'
-              ? ctx.totalFiles
-              : safeFiles.length,
-          encryptedCount:
-            typeof ctx.encryptedCount === 'number' ? ctx.encryptedCount : 0,
-          folders: safeFolders,
-          focusedFile: safeFocused,
-          files: safeFiles,
-        },
-        null,
-        2,
-      );
+    const documentText = untrustedDocumentText(body.workspaceContext);
+    if (documentText) {
+      sanitizedMessages.push({ role: 'user', parts: [{ text: documentText }] });
     }
 
-    const systemInstruction = [
-      'You are the built-in AI assistant inside VaultFiler, a local-first encrypted file management suite.',
-      'You assist the user with two roles:',
-      '1) File & Workspace Assistant: help organize folders, suggest tags, locate documents, analyze non-encrypted excerpts or OCR text provided below, and advise on batch operations, XLSX/PDF reporting, or local-first security practices.',
-      '2) General Assistant: answer general questions on coding, research, writing, math, or everyday topics accurately and concisely.',
-      'Privacy rule: Files marked encrypted=true have their contents withheld locally for zero-knowledge security. Never fabricate contents of encrypted files.',
-      'Keep responses clear, structured, and concise.',
-      '',
-      'Current Workspace Context (sanitized):',
-      contextBlock,
-    ].join('\n');
-
+    if (Date.now() - chatWindowStarted >= 60_000) {
+      chatWindowStarted = Date.now();
+      chatRequests = 0;
+    }
+    if (activeChats >= 2 || chatRequests >= 20) {
+      res.status(429).json({ error: 'VaultFiler chat request limit reached.' });
+      return;
+    }
+    activeChats++;
+    chatRequests++;
+    const upstream = new AbortController();
+    res.once('close', () => upstream.abort());
     try {
       const ai = new GoogleGenAI({ apiKey });
 
@@ -496,7 +545,8 @@ async function startServer(): Promise<void> {
           model: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
         contents: sanitizedMessages,
         config: {
-          systemInstruction,
+          systemInstruction: ASSISTANT_SYSTEM_INSTRUCTION,
+          abortSignal: upstream.signal,
         },
       });
 
@@ -518,6 +568,8 @@ async function startServer(): Promise<void> {
         res.write(`data: ${JSON.stringify({ error: failure.message })}\n\n`);
         res.end();
       }
+    } finally {
+      activeChats--;
     }
   });
 

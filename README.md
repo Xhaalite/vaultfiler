@@ -10,9 +10,8 @@ Gemini chat, and encrypted sync to the server's local data directory.
 - **Explore and organize:** import files, create folders and text documents,
   search and sort the index, star files, add tags, and inspect or download files.
 - **Encrypt selected files:** encrypt or decrypt file contents locally with
-  AES-256-GCM. A passphrase-derived key uses PBKDF2-SHA256 with 310,000
-  iterations. Encryption is optional; imported files are initially stored as
-  plaintext.
+  AES-256-GCM. New keys use PBKDF2-SHA256 with 600,000 iterations. Imported
+  files are initially stored as plaintext.
 - **Search and OCR:** search filenames, tags, text excerpts, and OCR results.
   Tesseract.js recognizes text from images locally; the worker, WASM core, and
   English language model are bundled for offline use.
@@ -48,14 +47,16 @@ browser profile and origin.
 From the project directory:
 
 ```sh
-npm install
+npm ci
 ```
 
-To use Gemini, open **Settings** in the app and add your API key under
-**Secrets**. Alternatively, developers may configure `GEMINI_API_KEY` in
-`.env.local` or `.env`; a shell environment variable takes precedence. The
-environment-variable method is optional and requires restarting the server
-after changes.
+The standalone web app can open without a token. To enable its sync and AI
+APIs, set `VAULTFILER_API_TOKEN` to a securely generated random value of at least
+32 characters, then sign in at the browser prompt with username `vaultfiler`
+and that token as the password. This setup is for one local user. Keep the server
+on loopback. For web-mode Gemini, configure `GEMINI_API_KEY` in the server
+environment or a private `.env.local` and restart the server. Desktop builds
+generate their own per-launch API token.
 
 Start the app:
 
@@ -100,16 +101,11 @@ it does not build the frontend.
 4. To encrypt content, initialize a master passphrase when prompted, then use
    the file's encryption action. The passphrase stays in memory and is cleared
    when you lock the vault or close/reload the app.
-5. To use the assistant, open **Settings > Secrets**, save your Gemini API key,
-   and open **AI Assistant**. Electron stores this secret using the operating
-   system's encrypted storage; in a browser it remains in memory until reload.
-   The key is sent through the local server to Google only when you chat. The
-   **Share Non-Encrypted File Context**
-   option controls whether file context accompanies messages; chat messages
-   themselves are sent to Gemini whenever you use chat. The default model is
-   `gemini-3.5-flash-lite`; developers can override it with `GEMINI_MODEL`.
-   If Google rejects a request, the assistant reports the upstream status and
-   whether to check key/model access, quota, or connectivity.
+5. To use the desktop assistant, copy your Gemini API key, open **Settings >
+   Secrets**, and select **Save from clipboard**. Confirm in the system dialog.
+   VaultFiler stores the key in encrypted operating-system storage. Chat sends
+   the current message to Gemini. To include the focused plaintext file's name
+   and excerpt, review the preview and enable sharing for that message.
 6. To configure sync, open **Cloud & Security**, enable sync, set a workspace
    ID, and save the settings. Unlock the same master passphrase on each client,
    then run **Sync Encrypted Vault Now**. Sync is manual.
@@ -121,29 +117,31 @@ it does not build the frontend.
   Electron uses a stable local origin and stores its browser data in the
   application's user-data directory, which normally survives software
   updates. Keep separate backups of important files.
-- Encryption protects file contents only after you explicitly encrypt them.
-  File names, tags, checksums, OCR text, and other index metadata are stored
-  locally in the browser database and are not encrypted there.
-- The master passphrase is not stored. If you forget it, the app cannot decrypt
-  encrypted files. **Create New Key** does not recover data encrypted with an
-  earlier passphrase.
-- When context sharing is enabled, the assistant sends workspace counts,
-  folder names, and limited metadata/text excerpts for non-encrypted files
-  along with your prompt to the server, which forwards the request to Google's
-  Gemini API. Encrypted file contents and the master passphrase are not included
-  in that context. Turn context sharing off to send chat prompts without file
-  context.
-- Your Gemini API key is not synced or logged. Electron stores it encrypted
-  using OS-backed secure storage; browser builds keep it in memory only. Chat
-  requests pass the key through the local server to Google.
-- Sync encrypts file contents and metadata on the client before sending them.
-  The sync server stores envelope files under `.vault-sync/`. It can still see
-  envelope identifiers, timestamps, versions, checksums, and sizes.
-- The included sync API has no authentication or access control. The local
-  server binds to loopback by default; do not expose it to an untrusted network
-  or use it as a public sync service without adding appropriate authentication,
-  authorization, and deployment protections. A workspace ID is not a password.
+- Encryption protects file contents after you explicitly encrypt them. Encrypted
+  file records exclude OCR text and excerpts. The profile upgrade removes those
+  fields from existing encrypted records. File names, tags, checksums, and OCR
+  for plaintext files are still stored locally. Older profile backups and
+  previously exported files may contain plaintext.
+- New encrypted data uses PBKDF2-HMAC-SHA256 at 600,000 iterations. Existing
+  310,000-iteration records remain readable. New sync envelopes require updated
+  clients and no longer publish the plaintext content digest.
+- The master passphrase is held in memory while unlocked. If you forget it,
+  VaultFiler cannot decrypt files protected by that passphrase.
+- For each chat message, you can explicitly share the focused plaintext file's
+  name and excerpt. VaultFiler sends the current prompt and any approved context
+  to Google's Gemini API. Earlier messages remain in the local conversation.
+- Electron stores the Gemini key in OS-backed secure storage and supplies it to
+  the local server over process IPC. A standalone browser installation uses the
+  local server's configured key.
+- The sync server stores encrypted envelopes under `.vault-sync/`. It can see
+  identifiers, timestamps, versions, ciphertext digests, and sizes. Older
+  envelopes may still expose plaintext digests until rewritten.
+- The included API serves a single trusted local user and binds to loopback.
+  Desktop authenticates the active app session. The standalone server requires
+  its configured token. Workspace IDs identify storage locations within that
+  user's authorization. Deploying a shared server requires separate tenant
+  authentication, workspace authorization, and TLS.
 - The desktop build is available through Electron. Run `npm run electron:dev`
-  for development or `npm run electron:build` to create a Windows NSIS installer
-  in `release/`. `npm run electron:start` builds and launches the production
-  Electron shell locally.
+  or `npm run electron:start` to build and launch the local desktop shell. Run
+  `npm run electron:build` to create a Windows NSIS installer
+  in `release/`.

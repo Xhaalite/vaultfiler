@@ -16,7 +16,7 @@
     "lint": "tsc --noEmit",
     "electron:compile": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outdir=electron-dist --out-extension:.js=.cjs",
     "electron:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server-dist/server.mjs",
-    "electron:dev": "npm run build && npm run electron:compile && concurrently -k -n server,electron \"npm run dev\" \"wait-on http://127.0.0.1:3000/api/sync/health && cross-env ELECTRON_START_URL=http://127.0.0.1:3000 electron .\"",
+    "electron:dev": "npm run electron:start",
     "electron:build": "npm run build && npm run electron:compile && npm run electron:server && electron-builder",
     "electron:start": "npm run build && npm run electron:compile && npm run electron:server && electron ."
   },

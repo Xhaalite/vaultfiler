@@ -100,6 +100,8 @@ export interface SyncLogEntry {
 }
 
 export interface EncryptedSyncEnvelope {
+  format?: 2;
+  metadataSalt?: string;
   id: string;
   version: number;
   updatedAt: number;
@@ -130,27 +132,9 @@ export interface ReportColumnsConfig {
 }
 
 export interface ElectronAPI {
-  getSystemInfo: () => Promise<{
-    platform: string;
-    arch: string;
-    electronVersion: string;
-    hostname: string;
-    authorizedBaseDir: string | null;
-  }>;
-  selectDirectory: () => Promise<string | null>;
-  listDirectory: (relativeDir?: string) => Promise<
-    Array<{
-      name: string;
-      isDirectory: boolean;
-      size: number;
-      modifiedAt: number;
-    }>
-  >;
-  readFile: (relativePath: string) => Promise<Uint8Array>;
-  writeFile: (relativePath: string, data: Uint8Array) => Promise<boolean>;
-  deleteFile: (relativePath: string) => Promise<boolean>;
-  getGeminiApiKey: () => Promise<string | null>;
-  saveGeminiApiKey: (apiKey: string) => Promise<void>;
+  importDirectory: () => Promise<Array<{ name: string; data: Uint8Array; modifiedAt: number }>>;
+  hasGeminiApiKey: () => Promise<boolean>;
+  saveGeminiApiKey: () => Promise<boolean>;
   clearGeminiApiKey: () => Promise<void>;
 }
 

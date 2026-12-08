@@ -206,19 +206,24 @@ describe('runTwoWayEncryptedSync rollback protection', () => {
     const passphrase = 'a sufficiently long test passphrase';
     const fileDigest = await sha256Hex(content);
     const authenticatedFile = { ...remoteFile, sha256: fileDigest };
-    const encryptedContent = await encryptBytes(content, passphrase);
+    const context = (purpose: string) =>
+      JSON.stringify(['VaultFiler sync v2', 'workspace_123', remoteFile.id, purpose]);
+    const encryptedContent = await encryptBytes(content, passphrase, context('content'));
     const encryptedMetadata = await encryptJson(
       { kind: 'file', file: authenticatedFile },
       passphrase,
-      encryptedContent.meta.salt,
+      undefined,
+      context('metadata'),
     );
     return {
+      format: 2,
       id: authenticatedFile.id,
       version: authenticatedFile.syncVersion,
       updatedAt: authenticatedFile.updatedAt,
-      checksum: fileDigest,
+      checksum: await sha256Hex(encryptedContent.ciphertext),
       iv: encryptedContent.meta.iv,
       salt: encryptedContent.meta.salt,
+      metadataSalt: encryptedMetadata.saltB64,
       metadataCiphertext: encryptedMetadata.ciphertextB64,
       metadataIv: encryptedMetadata.ivB64,
       ciphertext: arrayBufferToBase64(encryptedContent.ciphertext),
@@ -235,7 +240,7 @@ describe('runTwoWayEncryptedSync rollback protection', () => {
       getAllFolders: localVaultDb.getAllFolders,
       getBlob: localVaultDb.getBlob,
       saveFile: localVaultDb.saveFile,
-      saveBlob: localVaultDb.saveBlob,
+      saveFileWithBlob: localVaultDb.saveFileWithBlob,
       saveFolder: localVaultDb.saveFolder,
       dequeueSync: localVaultDb.dequeueSync,
       saveSyncConfig: localVaultDb.saveSyncConfig,
@@ -251,8 +256,9 @@ describe('runTwoWayEncryptedSync rollback protection', () => {
     localVaultDb.saveFile = async (value) => {
       savedFiles.push(value);
     };
-    localVaultDb.saveBlob = async (id) => {
-      savedBlobs.push(id);
+    localVaultDb.saveFileWithBlob = async (value) => {
+      savedBlobs.push(value.id);
+      savedFiles.push(value);
     };
     localVaultDb.saveFolder = async () => {};
     localVaultDb.dequeueSync = async () => {};

@@ -13,8 +13,10 @@ import {
   encryptBytes,
   encryptJson,
   sha256Hex,
+  LEGACY_PBKDF2_ITERATIONS,
+  PBKDF2_ITERATIONS,
 } from './cryptoService';
-import { localVaultDb } from './localVaultDb';
+import { localVaultDb, protectFileIndex } from './localVaultDb';
 import { generateId } from './seedWorkspace';
 
 interface SyncedItemPayload {
@@ -29,6 +31,10 @@ export async function isEnvelopeConsistentWithPayload(
 ): Promise<boolean> {
   if (!payload || typeof payload !== 'object') return false;
   const item = payload as Partial<SyncedItemPayload>;
+  if (envelope.format === 2) {
+    const encrypted = envelope.ciphertext ?? envelope.metadataCiphertext;
+    if (envelope.checksum !== await sha256Hex(base64ToArrayBuffer(encrypted))) return false;
+  }
 
   if (item.kind === 'file' && item.file) {
     const file = item.file;
@@ -42,7 +48,7 @@ export async function isEnvelopeConsistentWithPayload(
       fileVersion >= 1 &&
       envelope.version === fileVersion &&
       /^[a-f0-9]{64}$/.test(file.sha256) &&
-      envelope.checksum === file.sha256
+      (envelope.format === 2 || envelope.checksum === file.sha256)
     );
   }
 
@@ -56,7 +62,7 @@ export async function isEnvelopeConsistentWithPayload(
       Number.isSafeInteger(envelope.updatedAt) &&
       envelope.updatedAt === folder.updatedAt &&
       envelope.version === 1 &&
-      envelope.checksum === checksum
+      (envelope.format === 2 || envelope.checksum === checksum)
     );
   }
 
@@ -80,6 +86,7 @@ export function isNewerSyncRevision(
 }
 
 interface ManifestItem {
+  format?: 2;
   id: string;
   version: number;
   updatedAt: number;
@@ -125,36 +132,48 @@ export async function fetchRemoteManifest(config: SyncConfig): Promise<ManifestI
   return data.items || [];
 }
 
+function syncContext(workspace: string, id: string, purpose: 'metadata' | 'content'): string {
+  return JSON.stringify(['VaultFiler sync v2', workspace, id, purpose]);
+}
+
 async function buildEncryptedFileEnvelope(
   file: VaultFile,
   passphrase: string,
+  workspace: string,
 ): Promise<EncryptedSyncEnvelope> {
   const rawBlob = await localVaultDb.getBlob(file.id);
   let plainBytes: ArrayBuffer;
   if (!rawBlob) {
-    plainBytes = new ArrayBuffer(0);
-  } else if (file.encryptionStatus === 'encrypted' && file.cryptoMeta) {
+    throw new Error(`Local file data is missing for ${file.id}.`);
+  } else if (file.encryptionStatus === 'encrypted') {
+    if (!file.cryptoMeta) throw new Error(`Local encryption metadata is missing for ${file.id}.`);
     plainBytes = await decryptBytes(rawBlob, passphrase, file.cryptoMeta);
   } else {
     plainBytes = rawBlob;
   }
 
-  const encryptedPayload = await encryptBytes(plainBytes, passphrase);
+  const encryptedPayload = await encryptBytes(
+    plainBytes, passphrase, syncContext(workspace, file.id, 'content'),
+  );
   const metadataPayload: SyncedItemPayload = {
     kind: 'file',
     file: {
-      ...file,
+      ...protectFileIndex(file),
       syncState: 'synced',
       lastSyncedAt: Date.now(),
     },
   };
-  const encryptedMeta = await encryptJson(metadataPayload, passphrase, encryptedPayload.meta.salt);
+  const encryptedMeta = await encryptJson(
+    metadataPayload, passphrase, undefined, syncContext(workspace, file.id, 'metadata'),
+  );
 
   return {
+    format: 2,
+    metadataSalt: encryptedMeta.saltB64,
     id: file.id,
     version: file.syncVersion || 1,
     updatedAt: file.updatedAt,
-    checksum: file.sha256,
+    checksum: await sha256Hex(encryptedPayload.ciphertext),
     iv: encryptedPayload.meta.iv,
     salt: encryptedPayload.meta.salt,
     metadataCiphertext: encryptedMeta.ciphertextB64,
@@ -166,13 +185,18 @@ async function buildEncryptedFileEnvelope(
 async function buildEncryptedFolderEnvelope(
   folder: VaultFolder,
   passphrase: string,
+  workspace: string,
 ): Promise<EncryptedSyncEnvelope> {
   const encryptedMeta = await encryptJson<SyncedItemPayload>(
     { kind: 'folder', folder },
     passphrase,
+    undefined,
+    syncContext(workspace, folder.id, 'metadata'),
   );
-  const checksum = await sha256Hex(new TextEncoder().encode(JSON.stringify(folder)).buffer);
+  const checksum = await sha256Hex(base64ToArrayBuffer(encryptedMeta.ciphertextB64));
   return {
+    format: 2,
+    metadataSalt: encryptedMeta.saltB64,
     id: folder.id,
     version: 1,
     updatedAt: folder.updatedAt,
@@ -235,8 +259,9 @@ export async function runTwoWayEncryptedSync(
   // 3. Push newer local folders & files
   for (const folder of localFolders) {
     const remote = remoteMap.get(folder.id);
-    if (!remote || folder.updatedAt > remote.updatedAt) {
-      const envelope = await buildEncryptedFolderEnvelope(folder, passphrase);
+    if (!remote || folder.updatedAt > remote.updatedAt ||
+        (folder.updatedAt === remote.updatedAt && remote.format === undefined)) {
+      const envelope = await buildEncryptedFolderEnvelope(folder, passphrase, config.workspaceId);
       const putRes = await fetch(
         `${base}/${encodeURIComponent(config.workspaceId)}/items/${encodeURIComponent(folder.id)}`,
         {
@@ -254,8 +279,10 @@ export async function runTwoWayEncryptedSync(
 
   for (const file of localFiles) {
     const remote = remoteMap.get(file.id);
-    if (!remote || file.updatedAt > remote.updatedAt || file.syncState === 'pending-push') {
-      const envelope = await buildEncryptedFileEnvelope(file, passphrase);
+    if (!remote || isNewerSyncRevision({ updatedAt: file.updatedAt, version: file.syncVersion || 1 }, remote.updatedAt, remote.version) ||
+        (remote.format === undefined && remote.checksum === file.sha256 && file.updatedAt === remote.updatedAt &&
+          (file.syncVersion || 1) === remote.version)) {
+      const envelope = await buildEncryptedFileEnvelope(file, passphrase, config.workspaceId);
       const putRes = await fetch(
         `${base}/${encodeURIComponent(config.workspaceId)}/items/${encodeURIComponent(file.id)}`,
         {
@@ -293,11 +320,20 @@ export async function runTwoWayEncryptedSync(
       );
       if (!res.ok) continue;
       const envelope = (await res.json()) as EncryptedSyncEnvelope;
+      if (envelope.format !== undefined && envelope.format !== 2) {
+        throw new Error('Unsupported sync envelope format.');
+      }
+      if (envelope.format === 2 && !envelope.metadataSalt) {
+        throw new Error('Missing sync metadata salt.');
+      }
+      const currentFormat = envelope.format === 2;
       const meta = await decryptJson<SyncedItemPayload>(
         envelope.metadataCiphertext,
         passphrase,
         envelope.metadataIv,
-        envelope.salt,
+        currentFormat ? envelope.metadataSalt! : envelope.salt,
+        currentFormat ? PBKDF2_ITERATIONS : LEGACY_PBKDF2_ITERATIONS,
+        currentFormat ? syncContext(config.workspaceId, remote.id, 'metadata') : undefined,
       );
 
       if (
@@ -321,13 +357,13 @@ export async function runTwoWayEncryptedSync(
         const plainBytes = await decryptBytes(cipherBytes, passphrase, {
           algorithm: 'AES-256-GCM',
           kdf: 'PBKDF2-SHA256',
-          iterations: 310_000,
+          iterations: currentFormat ? PBKDF2_ITERATIONS : LEGACY_PBKDF2_ITERATIONS,
           iv: envelope.iv,
           salt: envelope.salt,
           encryptedAt: envelope.updatedAt,
-        });
+        }, currentFormat ? syncContext(config.workspaceId, remote.id, 'content') : undefined);
         const actualChecksum = await sha256Hex(plainBytes);
-        if (actualChecksum !== envelope.checksum) {
+        if (actualChecksum !== meta.file.sha256) {
           throw new Error(`Remote checksum mismatch for ${meta.file.id}.`);
         }
 
@@ -339,13 +375,12 @@ export async function runTwoWayEncryptedSync(
           cryptoMeta = reEncrypted.meta;
         }
 
-        await localVaultDb.saveBlob(meta.file.id, storedBytes);
-        await localVaultDb.saveFile({
+        await localVaultDb.saveFileWithBlob({
           ...meta.file,
           cryptoMeta,
           syncState: 'synced',
           lastSyncedAt: Date.now(),
-        });
+        }, storedBytes, localFile ?? null);
         pulled++;
       }
     }

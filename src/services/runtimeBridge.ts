@@ -13,7 +13,7 @@ export function detectRuntimeCapabilities(): RuntimeCapabilities {
   if (isElectron) {
     platformLabel = 'Electron Desktop Shell (Sandboxed IPC)';
   } else if (typeof navigator !== 'undefined' && navigator.platform) {
-    platformLabel = `Web Workspace · ${navigator.platform}`;
+    platformLabel = `Web Workspace Â· ${navigator.platform}`;
   }
 
   return {
@@ -25,34 +25,12 @@ export function detectRuntimeCapabilities(): RuntimeCapabilities {
 
 export async function importLocalDirectoryFiles(): Promise<File[]> {
   if (window.electronAPI) {
-    const selected = await window.electronAPI.selectDirectory();
-    if (!selected) return [];
-    const collected: File[] = [];
-
-    const visit = async (relativeDir: string) => {
-      const entries = await window.electronAPI!.listDirectory(relativeDir);
-      for (const entry of entries) {
-        const relativePath = relativeDir
-          ? `${relativeDir}/${entry.name}`
-          : entry.name;
-        if (entry.isDirectory) {
-          await visit(relativePath);
-          continue;
-        }
-
-        const bytes = await window.electronAPI!.readFile(relativePath);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        collected.push(
-          new File([copy.buffer], relativePath.replaceAll('\\', '/'), {
-            lastModified: entry.modifiedAt,
-          }),
-        );
-      }
-    };
-
-    await visit('');
-    return collected;
+    const files = await window.electronAPI.importDirectory();
+    return files.map(({ name, data, modifiedAt }) => new File(
+      [new Uint8Array(data)],
+      name,
+      { lastModified: modifiedAt },
+    ));
   }
 
   if (typeof window.showDirectoryPicker === 'function') {
@@ -73,14 +51,16 @@ export async function importLocalDirectoryFiles(): Promise<File[]> {
   return [];
 }
 
-export async function getSavedGeminiApiKey(): Promise<string | null> {
-  return window.electronAPI ? window.electronAPI.getGeminiApiKey() : null;
+export async function getGeminiKeyStatus(): Promise<boolean> {
+  if (window.electronAPI) return window.electronAPI.hasGeminiApiKey();
+  const response = await fetch('/api/ai/status');
+  if (!response.ok) return false;
+  return (await response.json()).configured === true;
 }
 
-export async function saveGeminiApiKey(apiKey: string): Promise<void> {
-  if (window.electronAPI) {
-    await window.electronAPI.saveGeminiApiKey(apiKey);
-  }
+export async function saveGeminiApiKey(): Promise<boolean> {
+  if (!window.electronAPI) throw new Error('Configure the Gemini key in the local server environment.');
+  return window.electronAPI.saveGeminiApiKey();
 }
 
 export async function clearGeminiApiKey(): Promise<void> {
