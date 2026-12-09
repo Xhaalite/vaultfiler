@@ -12,6 +12,8 @@ app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('disable-gpu');
 let exitCode = 1;
 let confirmRemoval = false;
+const previewProbePath = '/vaultfiler-preview-probe';
+let previewRequests = 0;
 const timeout = setTimeout(() => finish(new Error('Desktop smoke test timed out.')), 20_000);
 
 function finish(error) {
@@ -30,6 +32,11 @@ clipboard.readText = async () => 'synthetic-gemini-key-never-sent';
 app.whenReady().then(() => {
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
     const url = new URL(details.url);
+    if (url.pathname === previewProbePath) {
+      previewRequests++;
+      callback({ cancel: true });
+      return;
+    }
     callback({ cancel: ['http:', 'https:'].includes(url.protocol) && url.hostname !== '127.0.0.1' });
   });
 });
@@ -59,6 +66,48 @@ app.on('browser-window-created', (_event, window) => {
         removed: await window.electronAPI.clearGeminiApiKey(),
         info: await (await fetch('/api/ai/status')).json(),
       }))()`), { removed: true, info: { configured: false } });
+
+      const previews = await window.webContents.executeJavaScript(`(async () => {
+        const waitFor = async (find) => {
+          for (let tries = 0; tries < 100; tries++) {
+            const value = find();
+            if (value) return value;
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+          throw new Error('Timed out waiting for the imported file preview.');
+        };
+        const probe = location.origin + ${JSON.stringify(previewProbePath)};
+        const html = '<a href="' + probe + '">Example link</a><iframe src="' + probe + '"></iframe>';
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">' +
+          '<rect width="8" height="8" fill="blue"/>' +
+          '<image href="' + probe + '" width="4" height="4"/></svg>';
+        await waitFor(() => document.querySelector('tbody tr'));
+        const chooser = document.querySelector('input[type="file"]');
+        const files = new DataTransfer();
+        files.items.add(new File([html], 'preview-fixture.html', { type: 'text/html' }));
+        files.items.add(new File([svg], 'preview-fixture.svg', { type: 'image/svg+xml' }));
+        chooser.files = files.files;
+        chooser.dispatchEvent(new Event('change', { bubbles: true }));
+
+        const focusFile = async (name) => {
+          const label = await waitFor(() => [...document.querySelectorAll('tbody span')]
+            .find(element => element.textContent === name));
+          label.click();
+        };
+        await focusFile('preview-fixture.html');
+        const text = await waitFor(() => document.querySelector('aside pre'));
+        const literalMarkup = text.textContent === html;
+        const liveMarkup = Boolean(text.closest('aside').querySelector('a[href], iframe, embed, object'));
+        await focusFile('preview-fixture.svg');
+        const image = await waitFor(() => {
+          const element = document.querySelector('aside img[alt="preview-fixture.svg"]');
+          return element?.naturalWidth ? element : null;
+        });
+        return { literalMarkup, liveMarkup, imageWidth: image.naturalWidth };
+      })()`);
+      assert.deepEqual(previews, { literalMarkup: true, liveMarkup: false, imageWidth: 8 });
+      assert.equal(previewRequests, 0);
+      console.log('PASS: imported HTML remains text and SVG image previews make no embedded requests.');
 
       const dbBundle = buildSync({
         entryPoints: [path.join(root, 'src/services/localVaultDb.ts')],
