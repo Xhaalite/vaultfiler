@@ -218,6 +218,8 @@ export const localVaultDb = {
           ? !stored
           : stored && stored.updatedAt === expected.updatedAt &&
             stored.syncVersion === expected.syncVersion &&
+            stored.syncState === expected.syncState &&
+            stored.lastSyncedAt === expected.lastSyncedAt &&
             stored.encryptionStatus === expected.encryptionStatus &&
             stored.cryptoMeta?.salt === expected.cryptoMeta?.salt &&
             stored.cryptoMeta?.iv === expected.cryptoMeta?.iv;

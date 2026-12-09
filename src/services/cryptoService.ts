@@ -13,7 +13,9 @@ function decodeParameter(value: string, bytes: number): Uint8Array<ArrayBuffer> 
 }
 
 function gcm(iv: Uint8Array<ArrayBuffer>, context?: string): AesGcmParams {
-  return { name: 'AES-GCM', iv, additionalData: context === undefined ? undefined : new TextEncoder().encode(context) };
+  return context === undefined
+    ? { name: 'AES-GCM', iv }
+    : { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(context) };
 }
 const CANARY_PLAINTEXT = 'VAULTFILER_E2EE_CANARY_V1';
 

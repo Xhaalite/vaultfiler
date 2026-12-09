@@ -90,6 +90,84 @@ app.on('browser-window-created', (_event, window) => {
         name: 'updated', revision: 2, unchangedQueue: true,
         absent: true, noBlob: true, pending: 'delete', scope: 'smoke_workspace', base: 2,
       });
+      const migrationBundle = buildSync({
+        stdin: {
+          contents: `export { localVaultDb as db } from './src/services/localVaultDb';
+            export { migrateLegacyFiles } from './src/services/encryptionMigration';
+            export { decryptBytes, encryptBytes } from './src/services/cryptoService';`,
+          resolveDir: root,
+        },
+        bundle: true, format: 'iife', globalName: 'smokeMigration', write: false,
+      }).outputFiles[0].text;
+      await window.webContents.executeJavaScript(migrationBundle + `
+        (async () => {
+          const { db, migrateLegacyFiles, decryptBytes, encryptBytes } = smokeMigration;
+          const check = (ok, message) => { if (!ok) throw new Error(message); };
+          const pass = 'synthetic migration passphrase';
+          const payload = new Uint8Array([0, 255, 12]).buffer;
+          const input = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+          const salt = crypto.getRandomValues(new Uint8Array(16));
+          const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 310000 },
+            input, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+          const legacy = async (id, explicit = true) => {
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const meta = { algorithm: 'AES-256-GCM', kdf: 'PBKDF2-SHA256',
+              salt: btoa(String.fromCharCode(...salt)), iv: btoa(String.fromCharCode(...iv)), encryptedAt: 1 };
+            if (explicit) meta.iterations = 310000;
+            const file = { id, name: id, updatedAt: 1, syncVersion: 4, syncState: 'synced', lastSyncedAt: 2,
+              encryptionStatus: 'encrypted', cryptoMeta: meta };
+            const bytes = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, payload);
+            return { file, bytes };
+          };
+          const implicit = await legacy('legacy_implicit', false);
+          const explicit = await legacy('legacy_explicit');
+          const corrupt = await legacy('legacy_corrupt');
+          new Uint8Array(corrupt.bytes)[0] ^= 1;
+          for (const { file, bytes } of [implicit, explicit, corrupt]) await db.saveFileWithBlob(file, bytes);
+          const missing = await legacy('legacy_missing');
+          await db.saveFile(missing.file);
+          const current = await encryptBytes(payload, pass);
+          const currentFile = { ...explicit.file, id: 'current', cryptoMeta: current.meta };
+          await db.saveFileWithBlob(currentFile, current.ciphertext);
+          const plainFile = { ...explicit.file, id: 'plain', encryptionStatus: 'plaintext', cryptoMeta: undefined };
+          await db.saveFileWithBlob(plainFile, payload);
+          const read = async (id) => (await db.getAllFiles()).find(file => file.id === id);
+          const same = (first, second) => String(new Uint8Array(first)) === String(new Uint8Array(second));
+          const queueBefore = JSON.stringify(await db.getSyncQueue());
+          const wrong = await migrateLegacyFiles('wrong passphrase');
+          check(wrong.upgraded === 0 && wrong.failed.length === 4, 'Wrong passphrase upgraded a file');
+          check(same(await db.getBlob(implicit.file.id), implicit.bytes), 'Wrong passphrase changed legacy bytes');
+          const aborted = await migrateLegacyFiles(pass, AbortSignal.abort());
+          check(aborted.upgraded === 0 && aborted.failed.length === 0, 'Cancelled upgrade wrote records');
+          const result = await migrateLegacyFiles(pass);
+          check(result.upgraded === 2 && result.failed.includes('legacy_corrupt') &&
+            result.failed.includes('legacy_missing') && result.failed.length === 2, 'Incorrect migration results');
+          for (const { file, bytes } of [implicit, explicit]) {
+            const saved = await read(file.id);
+            const stored = await db.getBlob(file.id);
+            check(saved.cryptoMeta.iterations === 600000 && saved.cryptoMeta.iv !== file.cryptoMeta.iv &&
+              saved.cryptoMeta.salt !== file.cryptoMeta.salt && !same(stored, bytes), 'Legacy encryption was not refreshed');
+            check(saved.updatedAt === file.updatedAt && saved.syncVersion === file.syncVersion &&
+              saved.syncState === file.syncState && saved.lastSyncedAt === file.lastSyncedAt,
+              'Migration changed sync state');
+            check(same(await decryptBytes(stored, pass, saved.cryptoMeta), payload), 'Migrated content changed');
+            check(same(await decryptBytes(bytes, pass, file.cryptoMeta), payload), 'Legacy backup no longer decrypts');
+            await db.saveFileWithBlob(file, bytes, file).then(
+              () => { throw new Error('Stale transaction replaced migrated ciphertext'); },
+              () => {},
+            );
+            check(same(await db.getBlob(file.id), stored), 'Failed transaction changed ciphertext');
+          }
+          const retry = await migrateLegacyFiles(pass);
+          check(retry.upgraded === 0 && retry.failed.length === 2, 'Retry rewrote upgraded records');
+          check(same(await db.getBlob(corrupt.file.id), corrupt.bytes) &&
+            (await read(corrupt.file.id)).cryptoMeta.iv === corrupt.file.cryptoMeta.iv &&
+            await db.getBlob(missing.file.id) === null &&
+            same(await db.getBlob(currentFile.id), current.ciphertext) &&
+            same(await db.getBlob(plainFile.id), payload), 'Migration changed an ineligible or failed record');
+          check(JSON.stringify(await db.getSyncQueue()) === queueBefore, 'Local migration queued uploads');
+        })()`);
+      console.log('PASS: legacy encryption migration, rejected writes, and recovery in IndexedDB.');
       console.log('PASS: utility-process authentication, native credential confirmation, and IndexedDB acknowledgment races.');
       finish();
     } catch (error) {
@@ -98,8 +176,10 @@ app.on('browser-window-created', (_event, window) => {
   });
 });
 
-app.on('quit', () => {
-  process.exitCode = exitCode;
+app.on('will-quit', (event) => {
+  if (!exitCode) return;
+  event.preventDefault();
+  app.exit(exitCode);
 });
 
 require(path.join(root, 'electron-dist', 'main.cjs'));

@@ -912,6 +912,7 @@ export default function App() {
           <SecurityCloudView
             passphrase={passphrase}
             hasCanary={hasCanary}
+            onEncryptionMigrated={refreshFromDb}
             onOpenLockModal={() => setLockModalOpen(true)}
             onLockVault={() => {
               setPassphrase(null);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Cloud,
@@ -18,6 +18,7 @@ import {
   testSyncConnection,
 } from '../services/cloudSyncService';
 import { detectRuntimeCapabilities } from '../services/runtimeBridge';
+import { migrateLegacyFiles } from '../services/encryptionMigration';
 import { formatBytes, formatDate } from '../services/seedWorkspace';
 
 interface SecurityCloudViewProps {
@@ -25,6 +26,7 @@ interface SecurityCloudViewProps {
   hasCanary: boolean;
   onOpenLockModal: () => void;
   onLockVault: () => void;
+  onEncryptionMigrated: () => Promise<void>;
   syncConfig: SyncConfig;
   onSaveSyncConfig: (config: SyncConfig) => Promise<void>;
   syncLogs: SyncLogEntry[];
@@ -38,6 +40,7 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
   hasCanary,
   onOpenLockModal,
   onLockVault,
+  onEncryptionMigrated,
   syncConfig,
   onSaveSyncConfig,
   syncLogs,
@@ -48,6 +51,9 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
   const [draftConfig, setDraftConfig] = useState<SyncConfig>(syncConfig);
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [migrating, setMigrating] = useState(false);
+  const [migrationFailures, setMigrationFailures] = useState<string[]>([]);
+  const migration = useRef<AbortController | null>(null);
   const [copiedId, setCopiedId] = useState(false);
   const [unscopedDeletes, setUnscopedDeletes] = useState<string[]>([]);
   const [remoteManifest, setRemoteManifest] = useState<
@@ -59,6 +65,30 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
   useEffect(() => {
     setDraftConfig(syncConfig);
   }, [syncConfig]);
+
+  useEffect(() => () => migration.current?.abort(), [passphrase]);
+
+  const handleEncryptionMigration = async () => {
+    if (!passphrase || migration.current) return;
+    const controller = new AbortController();
+    migration.current = controller;
+    setMigrating(true);
+    setMigrationFailures([]);
+    try {
+      const { upgraded, failed } = await migrateLegacyFiles(passphrase, controller.signal);
+      await onEncryptionMigrated();
+      if (controller.signal.aborted) return;
+      setMigrationFailures(failed);
+      onNotify(upgraded || failed.length
+        ? `Upgraded ${upgraded} local files. ${failed.length} could not be upgraded.`
+        : 'No legacy local file encryption to upgrade.', failed.length ? 'error' : 'info');
+    } catch {
+      if (!controller.signal.aborted) onNotify('Unable to complete the local encryption upgrade.', 'error');
+    } finally {
+      migration.current = null;
+      setMigrating(false);
+    }
+  };
 
   const generateWorkspaceId = () => {
     const bytes = crypto.getRandomValues(new Uint8Array(8));
@@ -216,6 +246,20 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
                   <Unlock className="w-3.5 h-3.5" />
                   <span>{hasCanary ? 'Unlock Master Passphrase' : 'Initialize Master Passphrase'}</span>
                 </button>
+              )}
+            </div>
+            <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400">
+              <button
+                type="button"
+                disabled={!passphrase || migrating}
+                onClick={handleEncryptionMigration}
+                className="px-3.5 py-2 font-medium rounded-md border border-slate-200 dark:border-slate-700 disabled:opacity-50"
+              >
+                {migrating ? 'Upgrading legacy files…' : 'Upgrade legacy local encryption'}
+              </button>
+              <p>Unlock the vault to upgrade older files on this device using your current passphrase.</p>
+              {migrationFailures.length > 0 && (
+                <p role="status">Could not upgrade: {migrationFailures.join(', ')}. You can retry the upgrade.</p>
               )}
             </div>
           </section>

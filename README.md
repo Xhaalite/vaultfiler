@@ -129,8 +129,20 @@ it does not build the frontend.
   for plaintext files are still stored locally. Older profile backups and
   previously exported files may contain plaintext.
 - New encrypted data uses PBKDF2-HMAC-SHA256 at 600,000 iterations. Existing
-  310,000-iteration records remain readable. New sync envelopes require updated
-  clients and no longer publish the plaintext content digest.
+  310,000-iteration records remain readable. To update local copies, unlock the
+  vault and select **Upgrade legacy local encryption** in **Cloud & Security**.
+  The upgrade re-encrypts each file in memory and commits its ciphertext and
+  encryption metadata together. Failed files are listed for retry. Run the
+  upgrade on each device with legacy local copies. For cloud copies, run
+  **Sync Encrypted Vault Now** with an updated client and server to upgrade
+  legacy envelopes.
+  New sync envelopes require updated clients and no longer publish the
+  plaintext content digest.
+- Vault file and sync encryption use symmetric AES-256-GCM, which
+  [NIST continues to recommend for authenticated encryption](https://csrc.nist.gov/projects/post-quantum-cryptography/faqs).
+  [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) establishes keys between
+  parties using public-key cryptography. VaultFiler derives its encryption
+  keys from the shared passphrase.
 - The master passphrase is held in memory while unlocked. If you forget it,
   VaultFiler cannot decrypt files protected by that passphrase.
 - For each chat message, you can explicitly share the focused plaintext file's
