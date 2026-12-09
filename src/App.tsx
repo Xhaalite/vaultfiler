@@ -86,7 +86,9 @@ export default function App() {
   const [lockModalOpen, setLockModalOpen] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [newNoteOpen, setNewNoteOpen] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [filesToDelete, setFilesToDelete] = useState<VaultFile[]>([]);
+  const [deletingFiles, setDeletingFiles] = useState(false);
+  const [deleteError, setDeleteError] = useState(false);
   const [ocrActiveFileId, setOcrActiveFileId] = useState<string | null>(null);
   const [ocrProgress, setOcrProgress] = useState<number | null>(null);
   const [assistantOpen, setAssistantOpen] = useState(false);
@@ -559,14 +561,37 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const requestFileDeletion = (ids: readonly string[]) => {
+    const requested = new Set(ids);
+    setDeleteError(false);
+    setFilesToDelete(files.filter((file) => requested.has(file.id)));
+  };
+
   const handleDeleteConfirmed = async () => {
-    if (!confirmDeleteId) return;
-    await localVaultDb.deleteFileRecord(confirmDeleteId, syncConfig);
-    if (focusedFileId === confirmDeleteId) setFocusedFileId(null);
-    setSelectedIds((prev) => prev.filter((id) => id !== confirmDeleteId));
-    setConfirmDeleteId(null);
-    await refreshFromDb();
-    notify('File deleted from local vault.');
+    if (filesToDelete.length === 0 || deletingFiles) return;
+    const ids = filesToDelete.map((file) => file.id);
+    setDeleteError(false);
+    setDeletingFiles(true);
+    try {
+      await localVaultDb.deleteFileRecords(ids, syncConfig);
+    } catch {
+      setDeleteError(true);
+      return;
+    } finally {
+      setDeletingFiles(false);
+    }
+
+    const removed = new Set(ids);
+    setFiles((prev) => prev.filter((file) => !removed.has(file.id)));
+    setFocusedFileId((prev) => prev && removed.has(prev) ? null : prev);
+    setSelectedIds((prev) => prev.filter((id) => !removed.has(id)));
+    setFilesToDelete([]);
+    try {
+      await refreshFromDb();
+      notify(ids.length === 1 ? 'File deleted from local vault.' : `${ids.length} files deleted from local vault.`);
+    } catch {
+      notify('Files deleted. Reload to refresh the vault and sync status.', 'error');
+    }
   };
 
   const handleAddTag = async (fileId: string, tag: string) => {
@@ -835,6 +860,7 @@ export default function App() {
                 setSelectedIds(allSelected ? [] : visibleIds);
               }}
               onFocusFile={(id) => setFocusedFileId(id)}
+              onDeleteSelected={() => requestFileDeletion(selectedIds)}
               onToggleStar={handleToggleStar}
               onCustomizeFileIcon={(file) => setIconTarget({ kind: 'file', file })}
               onNewNoteClick={() => setNewNoteOpen(true)}
@@ -866,7 +892,7 @@ export default function App() {
               onDecryptFile={handleDecryptFile}
               onRunOcr={handleRunOcr}
               onDownloadFile={handleDownloadFile}
-              onDeleteFile={(id) => setConfirmDeleteId(id)}
+              onDeleteFile={(id) => requestFileDeletion([id])}
               onCustomizeIcon={(file) => setIconTarget({ kind: 'file', file })}
               ocrProgress={focusedFile && ocrActiveFileId === focusedFile.id ? ocrProgress : null}
             />
@@ -897,6 +923,7 @@ export default function App() {
             onBatchEncrypt={handleBatchEncrypt}
             onBatchDecrypt={handleBatchDecrypt}
             onBatchOcr={handleBatchOcr}
+            onDeleteSelected={() => requestFileDeletion(selectedIds)}
             onOpenBatchIconPicker={() => setIconTarget({ kind: 'batch', ids: selectedIds })}
             onNotify={notify}
           />
@@ -1006,19 +1033,26 @@ export default function App() {
         />
       )}
 
-      {confirmDeleteId && (
+      {filesToDelete.length > 0 && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-lg">
-            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Delete File
+          <div role="alertdialog" aria-modal="true" aria-labelledby="delete-file-title" aria-describedby="delete-file-description" className="w-full max-w-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-lg">
+            <h3 id="delete-file-title" className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {filesToDelete.length === 1 ? 'Delete File' : `Delete ${filesToDelete.length} Files`}
             </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Remove this file permanently from your local vault? If cloud sync is enabled, the deletion will also queue for remote sync.
+            <p id="delete-file-description" className="text-xs text-slate-600 dark:text-slate-400">
+              Permanently remove the listed files from your local vault?
+              {syncConfig.enabled && ' These deletions will also be queued for the next cloud sync.'}
             </p>
+            <ul className="max-h-40 overflow-y-auto space-y-1 text-xs text-slate-600 dark:text-slate-400 break-all">
+              {filesToDelete.map((file) => <li key={file.id}>{file.name}</li>)}
+            </ul>
+            {deleteError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">Deletion failed. Please try again.</p>}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmDeleteId(null)}
+                autoFocus
+                disabled={deletingFiles}
+                onClick={() => setFilesToDelete([])}
                 className="px-3.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
               >
                 Cancel
@@ -1026,9 +1060,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleDeleteConfirmed}
-                className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 cursor-pointer"
+                disabled={deletingFiles}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
               >
-                Delete
+                {deletingFiles ? 'Deleting…' : 'Delete'}
               </button>
             </div>
           </div>

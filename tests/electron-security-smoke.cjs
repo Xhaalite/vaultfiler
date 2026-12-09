@@ -116,6 +116,38 @@ app.on('browser-window-created', (_event, window) => {
       const result = await window.webContents.executeJavaScript(dbBundle + `
         (async () => {
           const db = smokeDb.localVaultDb;
+          const fixtures = (await db.getAllFiles()).filter(file => file.name.startsWith('preview-fixture.'));
+          const button = (name, scope = document) => [...scope.querySelectorAll('button')]
+            .find(element => element.textContent.trim() === name);
+          const dialog = () => document.querySelector('[role="alertdialog"]');
+          const waitFor = async (find) => {
+            for (let tries = 0; tries < 100; tries++) {
+              const result = find();
+              if (result) return result;
+              await new Promise(resolve => setTimeout(resolve, 25));
+            }
+            throw new Error('Timed out waiting for batch deletion UI.');
+          };
+          for (const file of fixtures) {
+            const row = [...document.querySelectorAll('tbody tr')].find(row => row.textContent.includes(file.name));
+            row.cells[0].click();
+          }
+          (await waitFor(() => button('Delete Selected'))).click();
+          if ((await waitFor(dialog)).querySelectorAll('li').length !== 2) throw new Error('Expected two files in confirmation.');
+          button('Cancel', dialog()).click();
+          await waitFor(() => !dialog());
+          if ((await db.getAllFiles()).filter(file => file.name.startsWith('preview-fixture.')).length !== 2) {
+            throw new Error('Cancel changed the selected files.');
+          }
+          button('Delete Selected').click();
+          button('Delete', await waitFor(dialog)).click();
+          await waitFor(() => !dialog());
+          const remaining = await db.getAllFiles();
+          if (dialog() || !remaining.length || remaining.some(file => fixtures.some(target => target.id === file.id)) ||
+              (await Promise.all(fixtures.map(file => db.getBlob(file.id)))).some(blob => blob !== null)) {
+            throw new Error('Batch deletion did not remove exactly the selected files and their blobs.');
+          }
+
           const config = { enabled: true, endpointUrl: '/api/sync', workspaceId: 'smoke_workspace' };
           const file = { id: 'smoke_file', name: 'before', updatedAt: 1, syncVersion: 1,
             encryptionStatus: 'plaintext', syncState: 'pending-push' };
@@ -127,11 +159,19 @@ app.on('browser-window-created', (_event, window) => {
           await db.acknowledgeSync(first, file);
           const saved = (await db.getAllFiles()).find((entry) => entry.id === file.id);
           const second = (await db.getSyncQueue()).find((entry) => entry.itemId === file.id);
-          await db.deleteFileRecord(file.id, config);
+          const other = { ...file, id: 'smoke_second_file', updatedAt: 3, syncVersion: 5, encryptionStatus: 'encrypted' };
+          await db.saveFileWithBlob(other, new Uint8Array([9]).buffer);
+          await db.deleteFileRecords([file.id, other.id, file.id], config);
           await db.acknowledgeSync(second, saved);
           const absent = !(await db.getAllFiles()).some((entry) => entry.id === file.id);
           const noBlob = await db.getBlob(file.id) === null;
           const pending = (await db.getSyncQueue()).find((entry) => entry.itemId === file.id);
+          const otherDeletes = (await db.getSyncQueue()).filter(entry => entry.itemId === other.id);
+          if (otherDeletes.length !== 1 || otherDeletes[0].action !== 'delete' ||
+              otherDeletes[0].workspaceId !== config.workspaceId || otherDeletes[0].baseRevision.version !== 5 ||
+              await db.getBlob(other.id) !== null || (await db.getAllFiles()).some(record => record.id === other.id)) {
+            throw new Error('Batch delete did not preserve the scoped deletion for the second file.');
+          }
           return { name: saved.name, revision: saved.syncVersion, unchangedQueue: first.mutationId !== second.mutationId,
             absent, noBlob, pending: pending.action, scope: pending.workspaceId, base: pending.baseRevision.version };
         })()`);

@@ -8,6 +8,7 @@ import {
   ScanText,
   Square,
   Tag,
+  Trash2,
   Type,
   Unlock,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ interface BatchStudioViewProps {
   onBatchEncrypt: (ids: string[]) => Promise<void>;
   onBatchDecrypt: (ids: string[]) => Promise<void>;
   onBatchOcr: (ids: string[]) => Promise<void>;
+  onDeleteSelected: () => void;
   onOpenBatchIconPicker: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -45,6 +47,7 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
   onBatchEncrypt,
   onBatchDecrypt,
   onBatchOcr,
+  onDeleteSelected,
   onOpenBatchIconPicker,
   onNotify,
 }) => {
@@ -161,6 +164,15 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
                 Target Files ({selectedIds.length} / {files.length})
               </span>
               <div className="flex items-center gap-3 text-xs">
+                <button
+                  type="button"
+                  disabled={selectedFiles.length === 0 || busy}
+                  onClick={onDeleteSelected}
+                  className="inline-flex items-center gap-1 text-red-700 dark:text-red-400 hover:underline disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Selected
+                </button>
                 <button
                   type="button"
                   onClick={() => onSetSelectedIds(files.map((f) => f.id))}

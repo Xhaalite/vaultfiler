@@ -144,28 +144,31 @@ function scopedSyncAction(itemId: string, action: SyncQueueItem['action'], confi
   };
 }
 
-async function deleteAndQueue(id: string, storeName: string, config?: SyncConfig): Promise<void> {
+async function deleteAndQueue(ids: readonly string[], storeName: string, config?: SyncConfig): Promise<void> {
+  if (ids.length === 0) return;
   const db = await openDb();
   const stores = storeName === STORE_FILES ? [storeName, STORE_BLOBS, STORE_SYNC_QUEUE] : [storeName, STORE_SYNC_QUEUE];
   return new Promise((resolve, reject) => {
     const tx = db.transaction(stores, 'readwrite');
     const records = tx.objectStore(storeName);
-    const current = records.get(id);
     tx.oncomplete = () => { db.close(); resolve(); };
     tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Deletion aborted.')); };
-    current.onsuccess = () => {
-      const record = current.result as VaultFile | VaultFolder | undefined;
-      if (record && config?.enabled) {
-        const item = scopedSyncAction(id, 'delete', config);
-        item.baseRevision = {
-          updatedAt: record.updatedAt,
-          version: 'syncVersion' in record ? record.syncVersion || 1 : 1,
-        };
-        tx.objectStore(STORE_SYNC_QUEUE).put(item);
-      }
-      records.delete(id);
-      if (storeName === STORE_FILES) tx.objectStore(STORE_BLOBS).delete(id);
-    };
+    for (const id of new Set(ids)) {
+      const current = records.get(id);
+      current.onsuccess = () => {
+        const record = current.result as VaultFile | VaultFolder | undefined;
+        if (record && config?.enabled) {
+          const item = scopedSyncAction(id, 'delete', config);
+          item.baseRevision = {
+            updatedAt: record.updatedAt,
+            version: 'syncVersion' in record ? record.syncVersion || 1 : 1,
+          };
+          tx.objectStore(STORE_SYNC_QUEUE).put(item);
+        }
+        records.delete(id);
+        if (storeName === STORE_FILES) tx.objectStore(STORE_BLOBS).delete(id);
+      };
+    }
   });
 }
 
@@ -233,7 +236,11 @@ export const localVaultDb = {
   },
 
   async deleteFileRecord(id: string, config?: SyncConfig): Promise<void> {
-    await deleteAndQueue(id, STORE_FILES, config);
+    await deleteAndQueue([id], STORE_FILES, config);
+  },
+
+  async deleteFileRecords(ids: readonly string[], config?: SyncConfig): Promise<void> {
+    await deleteAndQueue(ids, STORE_FILES, config);
   },
 
   async getBlob(id: string): Promise<ArrayBuffer | null> {
@@ -254,7 +261,7 @@ export const localVaultDb = {
   },
 
   async deleteFolder(id: string, config?: SyncConfig): Promise<void> {
-    await deleteAndQueue(id, STORE_FOLDERS, config);
+    await deleteAndQueue([id], STORE_FOLDERS, config);
   },
 
   async getKv<T>(key: string): Promise<T | null> {

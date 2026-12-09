@@ -13,6 +13,7 @@ import {
   Search,
   Square,
   Star,
+  Trash2,
   Unlock,
   Upload,
 } from 'lucide-react';
@@ -57,6 +58,7 @@ interface FileExplorerProps {
   onImportDirectory: () => void;
   supportsDirectoryPicker: boolean;
   onOpenBatchStudio: () => void;
+  onDeleteSelected: () => void;
   assistantOpen: boolean;
   onToggleAssistant: () => void;
 }
@@ -94,6 +96,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   onImportDirectory,
   supportsDirectoryPicker,
   onOpenBatchStudio,
+  onDeleteSelected,
   assistantOpen,
   onToggleAssistant,
 }) => {
@@ -168,13 +171,23 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
           <div className="flex items-center gap-2 flex-wrap">
             {selectedIds.length > 0 && (
-              <button
-                type="button"
-                onClick={onOpenBatchStudio}
-                className="px-3 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap cursor-pointer"
-              >
-                Batch Actions ({selectedIds.length})
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenBatchStudio}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap cursor-pointer"
+                >
+                  Batch Actions ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={onDeleteSelected}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Selected
+                </button>
+              </>
             )}
 
             <button
