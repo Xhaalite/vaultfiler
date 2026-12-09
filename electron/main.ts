@@ -27,9 +27,9 @@ function getGeminiKeyPath(): string {
   return path.join(app.getPath('userData'), GEMINI_KEY_FILE);
 }
 
-function assertSecureStorageAvailable(): void {
-  if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('Secure operating-system storage is unavailable.');
+async function assertSecureStorageAvailable(): Promise<void> {
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+    throw new Error('Secure operating-system storage is unavailable. Unlock your key store and try again.');
   }
   const storageBackend =
     typeof safeStorage.getSelectedStorageBackend === 'function'
@@ -41,13 +41,16 @@ function assertSecureStorageAvailable(): void {
 }
 
 async function readGeminiKey(): Promise<string | undefined> {
-  try {
-    const encrypted = await fs.promises.readFile(getGeminiKeyPath());
-    assertSecureStorageAvailable();
-    return safeStorage.decryptString(encrypted);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+  const encrypted = await fs.promises.readFile(getGeminiKeyPath()).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
     throw error;
+  });
+  if (!encrypted) return undefined;
+  try {
+    await assertSecureStorageAvailable();
+    return (await safeStorage.decryptStringAsync(encrypted)).result;
+  } catch {
+    throw new Error('Unable to unlock the saved Gemini API key. Check your operating-system key store and restart VaultFiler to retry.');
   }
 }
 
@@ -247,11 +250,16 @@ app.whenReady().then(() => {
     if (key.length < 20 || key.length > 512 || !/^[!-~]+$/.test(key)) {
       throw new Error('Copy a valid Gemini API key (20-512 characters) first.');
     }
-    assertSecureStorageAvailable();
+    await readGeminiKey();
+    await assertSecureStorageAvailable();
+    const encrypted = await safeStorage.encryptStringAsync(key).catch(() => {
+      throw new Error('Unable to encrypt the Gemini API key. Unlock your operating-system key store and try again.');
+    });
+    assertTrustedFrame(event);
     const keyPath = getGeminiKeyPath();
     const tempPath = `${keyPath}.${randomBytes(12).toString('hex')}.tmp`;
     try {
-      await fs.promises.writeFile(tempPath, safeStorage.encryptString(key), { mode: 0o600, flag: 'wx' });
+      await fs.promises.writeFile(tempPath, encrypted, { mode: 0o600, flag: 'wx' });
       await fs.promises.rename(tempPath, keyPath);
       await publishGeminiKey(key);
       return true;

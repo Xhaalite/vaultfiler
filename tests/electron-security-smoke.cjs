@@ -1,12 +1,15 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { app, clipboard, dialog, session } = require('electron');
+const { readFile } = require('node:fs/promises');
+const { app, clipboard, dialog, safeStorage, session } = require('electron');
 const { buildSync } = require('esbuild');
 
 const root = path.resolve(__dirname, '..');
 const profile = process.env.VAULTFILER_SMOKE_PROFILE;
 if (!profile) throw new Error('Use npm run test:electron to create an isolated profile.');
 app.setPath('userData', profile);
+const phase = process.env.VAULTFILER_SMOKE_PHASE;
+const keyPath = path.join(profile, 'gemini-api-key.bin');
 app.setAppPath(root);
 app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('disable-gpu');
@@ -45,6 +48,25 @@ app.on('browser-window-created', (_event, window) => {
   window.hide();
   window.webContents.once('did-finish-load', async () => {
     try {
+      if (phase === 'replace-legacy' || phase === 'restart') {
+        assert.deepEqual(await window.webContents.executeJavaScript(`(async () => ({
+          saved: await window.electronAPI.hasGeminiApiKey(),
+          info: await (await fetch('/api/ai/status')).json(),
+        }))()`), { saved: true, info: { configured: true } });
+        const decrypted = await safeStorage.decryptStringAsync(await readFile(keyPath));
+        assert.equal(decrypted.result, phase === 'restart'
+          ? 'synthetic-gemini-key-never-sent' : 'synthetic-legacy-key-never-sent');
+      }
+      if (phase === 'restart') {
+        confirmRemoval = true;
+        assert.deepEqual(await window.webContents.executeJavaScript(`(async () => ({
+          removed: await window.electronAPI.clearGeminiApiKey(),
+          info: await (await fetch('/api/ai/status')).json(),
+        }))()`), { removed: true, info: { configured: false } });
+        console.log('PASS: saved credential survives restart and can be removed.');
+        finish();
+        return;
+      }
       const url = window.webContents.getURL();
       const unauthorized = await fetch(new URL('/api/sync/smoke_workspace/manifest', url));
       assert.equal(unauthorized.status, 401);
@@ -61,11 +83,17 @@ app.on('browser-window-created', (_event, window) => {
         sync: 200, protocol: '2', saved: true, cancelled: false,
         info: { configured: true }, node: 'undefined', keyGetter: 'undefined',
       });
-      confirmRemoval = true;
-      assert.deepEqual(await window.webContents.executeJavaScript(`(async () => ({
-        removed: await window.electronAPI.clearGeminiApiKey(),
-        info: await (await fetch('/api/ai/status')).json(),
-      }))()`), { removed: true, info: { configured: false } });
+      const ciphertext = await readFile(keyPath);
+      const decrypt = safeStorage.decryptStringAsync;
+      safeStorage.decryptStringAsync = async () => { throw new Error('Key store temporarily unavailable'); };
+      try {
+        await assert.rejects(window.webContents.executeJavaScript('window.electronAPI.hasGeminiApiKey()'), /restart VaultFiler/);
+        await assert.rejects(window.webContents.executeJavaScript('window.electronAPI.saveGeminiApiKey()'), /restart VaultFiler/);
+        assert.deepEqual(await readFile(keyPath), ciphertext);
+      } finally {
+        safeStorage.decryptStringAsync = decrypt;
+      }
+      assert.equal(await window.webContents.executeJavaScript('window.electronAPI.saveGeminiApiKey()'), true);
 
       const previews = await window.webContents.executeJavaScript(`(async () => {
         const waitFor = async (find) => {

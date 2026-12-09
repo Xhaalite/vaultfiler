@@ -10,18 +10,26 @@ async function main() {
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.GEMINI_API_KEY;
     delete env.NODE_OPTIONS;
-    const child = spawn(require('electron'), [path.join(__dirname, 'electron-security-smoke.cjs')], {
-      env, stdio: 'inherit', windowsHide: true,
-    });
-    const timeout = setTimeout(() => child.kill(), 25_000);
-    try {
-      process.exitCode = await new Promise((resolve, reject) => {
-        child.once('error', reject);
-        child.once('close', (code) => resolve(code ?? 1));
+    const electron = process.env.VAULTFILER_SMOKE_ELECTRON || require('electron');
+    const legacyElectron = process.env.VAULTFILER_LEGACY_ELECTRON;
+    async function run(executable, fixture, phase) {
+      const child = spawn(executable, [path.join(__dirname, fixture)], {
+        env: { ...env, VAULTFILER_SMOKE_PHASE: phase }, stdio: 'inherit', windowsHide: true,
       });
-    } finally {
-      clearTimeout(timeout);
+      const timeout = setTimeout(() => child.kill(), 25_000);
+      try {
+        const code = await new Promise((resolve, reject) => {
+          child.once('error', reject);
+          child.once('close', resolve);
+        });
+        if (code !== 0) throw new Error(`Electron smoke phase "${phase}" failed (exit ${code}).`);
+      } finally {
+        clearTimeout(timeout);
+      }
     }
+    if (legacyElectron) await run(legacyElectron, 'electron-legacy-credential.cjs', 'seed');
+    await run(electron, 'electron-security-smoke.cjs', legacyElectron ? 'replace-legacy' : 'save');
+    await run(electron, 'electron-security-smoke.cjs', 'restart');
   } finally {
     await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
