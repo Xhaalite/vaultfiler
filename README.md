@@ -6,10 +6,7 @@ search, offline English OCR, and batch operations. You can encrypt selected
 files, export files to ZIP, and export inventories to XLSX or PDF. Gemini chat
 and encrypted sync are optional. A fresh profile starts with sample content.
 
-**Release status:** 0.2.1 beta candidate. The package declares `UNLICENSED`
-and the repository includes no project license. Contact the rights holder for
-permission to use, modify, or redistribute the project as FOSS. Third-party
-dependencies have their own license terms.
+**Release status:** 0.2.3 beta candidate. The license is MIT and this is completely free and open source software (FOSS) provided as-is without a warranty. Feel free to fork it!
 
 ## Download Integrity Verification
 
