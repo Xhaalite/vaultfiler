@@ -418,8 +418,9 @@ npm run test:electron
   loopback and synthetic data without a real Gemini key.
 - `npm run test:electron` launches the real Electron shell with an isolated
   temporary profile and synthetic clipboard credential. It exercises native
-  credential confirmation, API authorization, IndexedDB sync races, and
-  ciphertext migration and recovery. Use a desktop session with OS-backed
+  credential confirmation, key-store failure and retry, credential persistence
+  after restart, API authorization, IndexedDB sync races, and ciphertext
+  migration and recovery. Use a desktop session with OS-backed
   credential storage and leave port `43187` free. The runner removes the test
   profile when it exits.
 - Windows folder-import tests exercise hard links and junctions using a
@@ -428,6 +429,13 @@ npm run test:electron
   recursion depth of 16 below the selected folder.
 - Use `npm audit` to check the dependency graph against npm's current advisory
   data. This requires registry access.
+
+To exercise a credential written by the synchronous Electron 45 API, set
+`VAULTFILER_LEGACY_ELECTRON` to an Electron 45 runtime executable before
+running `npm run test:electron`. The runner seeds a dummy credential and
+then uses the same temporary profile to verify that the current runtime
+loads it, replaces it, and reads the replacement after restart. The legacy
+seed step intentionally emits the synchronous API deprecation warnings.
 
 Run a focused Node regression from the checkout root, for example:
 
