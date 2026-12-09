@@ -31,6 +31,8 @@ Checksums provide file integrity verification but are not a substitute for digit
 
 ## Verifying VaultFiler Releases
 
+See [SECURITY.md](SECURITY.md) for the security policy and private reporting guidance.
+
 ### Release Authenticity and Integrity
 
 VaultFiler uses SHA-256 checksums and OpenPGP (GPG) digital signatures to allow users to independently verify the authenticity and integrity of distributed release artifacts.
