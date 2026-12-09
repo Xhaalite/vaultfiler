@@ -11,6 +11,218 @@ and the repository includes no project license. Contact the rights holder for
 permission to use, modify, or redistribute the project as FOSS. Third-party
 dependencies have their own license terms.
 
+## Download Integrity Verification
+
+VaultFiler releases now include a `SHA256SUMS.txt` file containing SHA-256 checksums for distributed installers.
+
+To verify your download on Windows, open PowerShell in your download directory and run:
+
+```powershell
+Get-FileHash ".\VaultFiler-Setup.exe" -Algorithm SHA256
+```
+
+Replace the filename with the name of your downloaded installer.
+
+Compare the resulting hash with the corresponding entry in `SHA256SUMS.txt` from the official GitHub release. The values should match exactly, ignoring letter case.
+
+If the checksums do not match, do not execute the installer.
+
+Checksums provide file integrity verification but are not a substitute for digital signatures. VaultFiler currently does not have a certificate from a trusted authority, but a certificate has been made that says who I am and the installer is signed with it.
+
+## Verifying VaultFiler Releases
+
+### Release Authenticity and Integrity
+
+VaultFiler uses SHA-256 checksums and OpenPGP (GPG) digital signatures to allow users to independently verify the authenticity and integrity of distributed release artifacts.
+
+Users are strongly encouraged to verify downloaded installers before executing them.
+
+### 1. Download the Required Files
+
+Download the following files from the official VaultFiler GitHub release:
+
+| File                        | Description                   |
+| --------------------------- | ----------------------------- |
+| `VaultFiler-Setup.exe`      | VaultFiler installer          |
+| `SHA256SUMS.txt`            | SHA-256 checksum manifest     |
+| `SHA256SUMS.txt.asc`        | Detached OpenPGP signature    |
+| `vaultfiler-public-key.asc` | VaultFiler public signing key |
+
+Save all four files in the same directory.
+
+### 2. Install GnuPG
+
+GnuPG is required to verify the digital signature.
+
+- **Windows:** Download [Gpg4win](https://www.gpg4win.org/).
+- **Linux:** Install GnuPG using your distribution's package manager.
+- **macOS:** Install GnuPG using Homebrew (`brew install gnupg`).
+
+Windows users are encouraged to verify the integrity of Gpg4win itself by following its [official package integrity instructions](https://gpg4win.org/package-integrity.html).
+
+Confirm that GnuPG is installed by running:
+
+```bash
+gpg --version
+```
+
+### 3. Verify and Import the Public Key
+
+The official VaultFiler release signing key fingerprint is:
+
+```text
+6EFC 30EB A11C A191 801B  F446 4F2C D613 CAAE 312B
+```
+
+Before importing the public key, inspect its fingerprint:
+
+```bash
+gpg --show-keys --with-fingerprint vaultfiler-public-key.asc
+```
+
+Ensure that the complete fingerprint matches the official VaultFiler signing key fingerprint obtained from a trusted source.
+
+Do not rely solely on the key's displayed name or email address to establish authenticity.
+
+If the fingerprint matches, import the public key:
+
+```bash
+gpg --import vaultfiler-public-key.asc
+```
+
+For maximum security, confirm the fingerprint through an independently trusted source or against a previously verified copy of the signing key.
+
+### 4. Verify the Digital Signature
+
+Verify the authenticity of the checksum manifest using the imported public key:
+
+```bash
+gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+```
+
+A successful verification should include a message similar to:
+
+```text
+gpg: Good signature from ...
+```
+
+Confirm that the signature belongs to the expected VaultFiler signing key.
+
+GnuPG may display a warning indicating that the key is not certified with a trusted signature. This is normal when the public key has not been independently certified through GnuPG's trust system.
+
+A good signature alone does not establish the identity of the signer. You must also verify the signing key's fingerprint.
+
+**If the signature is invalid, the signing key is unexpected, or the key has been revoked, do not proceed with installation.**
+
+### 5. Verify the Installer's SHA-256 Checksum
+
+Once the digital signature has been successfully verified, compare the installer's SHA-256 checksum against the authenticated checksum manifest.
+
+#### Windows (PowerShell)
+
+Open PowerShell in the directory containing the downloaded files.
+
+Run:
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath "VaultFiler-Setup.exe"
+```
+
+Display the expected checksum:
+
+```powershell
+Get-Content SHA256SUMS.txt
+```
+
+Compare the calculated hash with the expected hash corresponding to your installer filename. The hashes must match exactly, ignoring letter case.
+
+Alternatively, use the following automated verification script:
+
+```powershell
+$installer = "VaultFiler-Setup.exe"
+
+$pattern = '^([a-fA-F0-9]{64}) [ *]' +
+    [regex]::Escape($installer) + '$'
+
+$entries = @(Get-Content SHA256SUMS.txt |
+    Where-Object { $_ -match $pattern })
+
+if ($entries.Count -ne 1) {
+    throw "Missing or ambiguous checksum entry."
+}
+
+$expected = ($entries[0] -split '\s+', 2)[0]
+
+$actual = (Get-FileHash `
+    -LiteralPath $installer `
+    -Algorithm SHA256).Hash
+
+if ($actual -eq $expected) {
+    Write-Host "SHA-256 checksum verified." `
+        -ForegroundColor Green
+} else {
+    throw "CHECKSUM MISMATCH. Do not install."
+}
+```
+
+Replace the example installer filename with the actual filename provided in the release, if different.
+
+#### Linux
+
+```bash
+sha256sum --check SHA256SUMS.txt
+```
+
+#### macOS
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+Successful verification should produce output similar to:
+
+```text
+VaultFiler-Setup.exe: OK
+```
+
+If the checksum manifest lists multiple release artifacts, download all listed files or verify the checksum corresponding to your downloaded artifact individually.
+
+### 6. Understanding the Verification Results
+
+| Verification           | Purpose                                            |
+| ---------------------- | -------------------------------------------------- |
+| Public key fingerprint | Establishes the expected signing identity          |
+| OpenPGP signature      | Authenticates the checksum manifest                |
+| SHA-256 checksum       | Verifies the integrity of the downloaded installer |
+
+All three checks should succeed before the installer is executed.
+
+### Security Warnings
+
+- Never install VaultFiler if its digital signature or SHA-256 checksum fails verification.
+- Download release artifacts only from official distribution channels.
+- Never accept an unexpected signing key without independently confirming its authenticity.
+- Report unexpected signing key changes, invalid signatures, or checksum mismatches through the project's documented security reporting process.
+- Do not assume that a matching checksum alone establishes authenticity. An attacker could replace both an installer and an unsigned checksum.
+
+### Windows SmartScreen and Code Signing
+
+OpenPGP release signatures are independent of Microsoft Authenticode code signing.
+
+Windows may display an unknown publisher or Microsoft Defender SmartScreen warning when launching an installer that does not have a trusted Authenticode signature.
+
+Successful OpenPGP and SHA-256 verification establishes that the downloaded installer matches the artifact authenticated by the trusted VaultFiler release signing key. It does not establish a certificate-authority-verified publisher identity, override Windows security policies, or guarantee that the software is free of vulnerabilities.
+
+Users should exercise appropriate caution when installing any software.
+
+### Commitment to Release Security
+
+VaultFiler provides cryptographically verifiable release artifacts to promote transparency, software integrity, and independent security verification.
+
+The public signing key is intentionally distributed to users. The corresponding private signing key is kept confidential and is never distributed with the application.
+
+Users are encouraged to independently verify every release before installation.
+
 ## Build and run from source
 
 Use Node.js 22.18 or newer, npm, and a modern browser with Web Crypto and
@@ -55,13 +267,13 @@ Basic Auth prompt. For example, generate a token with
 and put it in a private `.env.local` as `VAULTFILER_API_TOKEN`. Use the process
 environment or `.env.local` for the following settings.
 
-| Setting | Purpose |
-| --- | --- |
-| `PORT` | Standalone loopback port. Default `3000`. Changing it changes the browser origin and the IndexedDB vault you see. |
-| `VAULTFILER_API_TOKEN` | Standalone Basic Auth password. Use at least 32 random characters. |
-| `GEMINI_API_KEY` | Optional server-side key for browser-mode Gemini. |
-| `GEMINI_MODEL` | Optional model override. See `DEFAULT_GEMINI_MODEL` in [server.ts](server.ts) for the built-in default. |
-| `VAULTFILER_SYNC_DIR` | Optional standalone path for encrypted sync records. Default `.vault-sync/` under the project root. |
+| Setting                | Purpose                                                                                                           |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `PORT`                 | Standalone loopback port. Default `3000`. Changing it changes the browser origin and the IndexedDB vault you see. |
+| `VAULTFILER_API_TOKEN` | Standalone Basic Auth password. Use at least 32 random characters.                                                |
+| `GEMINI_API_KEY`       | Optional server-side key for browser-mode Gemini.                                                                 |
+| `GEMINI_MODEL`         | Optional model override. See `DEFAULT_GEMINI_MODEL` in [server.ts](server.ts) for the built-in default.           |
+| `VAULTFILER_SYNC_DIR`  | Optional standalone path for encrypted sync records. Default `.vault-sync/` under the project root.               |
 
 The server loads `.env.local` before `.env` and gives existing process
 environment values precedence. Keep tokens and provider keys out of commits.
@@ -87,14 +299,14 @@ code-signing certificate are unsigned.
 
 ## How it works
 
-| Area | Implementation |
-| --- | --- |
-| UI and local data | React and TypeScript. [localVaultDb.ts](src/services/localVaultDb.ts) stores file records, blobs, folders, settings, and sync actions in IndexedDB. |
-| Desktop boundary | [electron/main.ts](electron/main.ts) launches Express as an Electron utility process. [electron/preload.ts](electron/preload.ts) exposes a narrow IPC bridge for native features. |
-| Encryption and migration | [cryptoService.ts](src/services/cryptoService.ts) uses Web Crypto. [encryptionMigration.ts](src/services/encryptionMigration.ts) upgrades legacy local ciphertext. |
-| Sync | [cloudSyncService.ts](src/services/cloudSyncService.ts) encrypts and authenticates envelopes in the client. [server.ts](server.ts) validates and stores envelopes and tombstones. |
-| OCR and exports | [ocrService.ts](src/services/ocrService.ts) runs bundled Tesseract.js worker, WASM core, and English model assets locally. ZIP, XLSX, and PDF generation run in the client. |
-| Gemini | [assistantContext.ts](src/services/assistantContext.ts) builds the per-message context. Express makes the provider request with the server-side credential. |
+| Area                     | Implementation                                                                                                                                                                    |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| UI and local data        | React and TypeScript. [localVaultDb.ts](src/services/localVaultDb.ts) stores file records, blobs, folders, settings, and sync actions in IndexedDB.                               |
+| Desktop boundary         | [electron/main.ts](electron/main.ts) launches Express as an Electron utility process. [electron/preload.ts](electron/preload.ts) exposes a narrow IPC bridge for native features. |
+| Encryption and migration | [cryptoService.ts](src/services/cryptoService.ts) uses Web Crypto. [encryptionMigration.ts](src/services/encryptionMigration.ts) upgrades legacy local ciphertext.                |
+| Sync                     | [cloudSyncService.ts](src/services/cloudSyncService.ts) encrypts and authenticates envelopes in the client. [server.ts](server.ts) validates and stores envelopes and tombstones. |
+| OCR and exports          | [ocrService.ts](src/services/ocrService.ts) runs bundled Tesseract.js worker, WASM core, and English model assets locally. ZIP, XLSX, and PDF generation run in the client.       |
+| Gemini                   | [assistantContext.ts](src/services/assistantContext.ts) builds the per-message context. Express makes the provider request with the server-side credential.                       |
 
 ## Data and security boundaries
 
