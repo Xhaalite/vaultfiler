@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Local-first encrypted file management desktop application",
   "author": "Xhaalite",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
