@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.2.1",
   "type": "module",
   "description": "Local-first encrypted file management desktop application",
   "author": "Xhaalite",
@@ -87,14 +87,18 @@
       "electron-dist/main.cjs",
       "electron-dist/preload.cjs",
       "server-dist/**/*",
+      "assets/vaultfiler.png",
       "package.json"
     ],
     "win": {
+      "icon": "assets/vaultfiler.ico",
       "target": [
         "nsis"
       ]
     },
     "nsis": {
+      "installerIcon": "assets/vaultfiler.ico",
+      "uninstallerIcon": "assets/vaultfiler.ico",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     }

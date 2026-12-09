@@ -180,6 +180,7 @@ function createWindow(appUrl?: string): void {
     minWidth: 1024,
     minHeight: 700,
     title: 'VaultFiler',
+    icon: path.join(app.getAppPath(), 'assets', 'vaultfiler.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
