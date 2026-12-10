@@ -83,16 +83,13 @@ async function deriveAesKey(
 }
 
 export async function createVaultCanary(passphrase: string): Promise<VaultCanary> {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(passphrase, salt, PBKDF2_ITERATIONS, ['encrypt']);
   const encoded = new TextEncoder().encode(CANARY_PLAINTEXT);
-  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
+  const { ciphertext, meta } = await encryptBytes(encoded.buffer, passphrase);
 
   return {
-    salt: arrayBufferToBase64(salt.buffer),
-    iv: arrayBufferToBase64(iv.buffer),
-    ciphertext: arrayBufferToBase64(encrypted),
+    salt: meta.salt,
+    iv: meta.iv,
+    ciphertext: arrayBufferToBase64(ciphertext),
     iterations: PBKDF2_ITERATIONS,
     updatedAt: Date.now(),
   };
@@ -140,34 +137,36 @@ export async function decryptBytes(
   passphrase: string,
   meta: CryptoMetadata,
   context?: string,
+  signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
+  signal?.throwIfAborted();
   if (meta.algorithm !== 'AES-256-GCM' || meta.kdf !== 'PBKDF2-SHA256') {
     throw new Error('Unsupported encryption algorithm or KDF.');
   }
   const salt = decodeParameter(meta.salt, 16);
   const iv = decodeParameter(meta.iv, 12);
   const key = await deriveAesKey(passphrase, salt, meta.iterations ?? LEGACY_PBKDF2_ITERATIONS, ['decrypt']);
-  return crypto.subtle.decrypt(gcm(iv, context), key, cipherBytes);
+  signal?.throwIfAborted();
+  const plaintext = await crypto.subtle.decrypt(gcm(iv, context), key, cipherBytes);
+  if (signal?.aborted) {
+    new Uint8Array(plaintext).fill(0);
+    signal.throwIfAborted();
+  }
+  return plaintext;
 }
 
 export async function encryptJson<T>(
   payload: T,
   passphrase: string,
-  existingSaltB64?: string,
   context?: string,
 ): Promise<{ ciphertextB64: string; ivB64: string; saltB64: string }> {
-  const salt = existingSaltB64
-    ? decodeParameter(existingSaltB64, 16)
-    : crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(passphrase, salt, PBKDF2_ITERATIONS, ['encrypt']);
   const encoded = new TextEncoder().encode(JSON.stringify(payload));
-  const encrypted = await crypto.subtle.encrypt(gcm(iv, context), key, encoded);
+  const { ciphertext, meta } = await encryptBytes(encoded.buffer, passphrase, context);
 
   return {
-    ciphertextB64: arrayBufferToBase64(encrypted),
-    ivB64: arrayBufferToBase64(iv.buffer),
-    saltB64: arrayBufferToBase64(salt.buffer),
+    ciphertextB64: arrayBufferToBase64(ciphertext),
+    ivB64: meta.iv,
+    saltB64: meta.salt,
   };
 }
 
@@ -178,13 +177,18 @@ export async function decryptJson<T>(
   saltB64: string,
   iterations = LEGACY_PBKDF2_ITERATIONS,
   context?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const salt = decodeParameter(saltB64, 16);
-  const iv = decodeParameter(ivB64, 12);
   const cipherBuf = base64ToArrayBuffer(ciphertextB64);
-  const key = await deriveAesKey(passphrase, salt, iterations, ['decrypt']);
-  const decrypted = await crypto.subtle.decrypt(gcm(iv, context), key, cipherBuf);
-  return JSON.parse(new TextDecoder().decode(decrypted)) as T;
+  const decrypted = await decryptBytes(cipherBuf, passphrase, {
+    algorithm: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', salt: saltB64, iv: ivB64, iterations, encryptedAt: 0,
+  }, context, signal);
+  try {
+    signal?.throwIfAborted();
+    return JSON.parse(new TextDecoder().decode(decrypted)) as T;
+  } finally {
+    new Uint8Array(decrypted).fill(0);
+  }
 }
 
 export function evaluatePassphraseStrength(passphrase: string): {
