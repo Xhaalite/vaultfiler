@@ -87,13 +87,18 @@ assessment.
 
 - Vault data lives in the browser or Electron profile’s IndexedDB. Imports
   start in plaintext. Users opt in to file-content encryption. VaultFiler
-  uses Web Crypto AES-256-GCM with random 96-bit IVs and per-record salts.
+  uses Web Crypto AES-256-GCM. Each encryption call draws a fresh 128-bit
+  salt for its key derivation and an independent 96-bit IV, including canary,
+  file content, and sync metadata writes. Callers cannot supply an encryption
+  salt or IV. Uniqueness depends on Web Crypto's random generator.
   Current keys use PBKDF2-HMAC-SHA256 at 600,000 iterations. A weak passphrase
   can still be guessed offline from a stolen encrypted profile.
 - The passphrase is held in renderer memory while unlocked. The local index
   retains metadata such as names, tags, sizes, and checksums. Encrypted
-  records exclude indexed OCR and text excerpts. Decrypted downloads, ZIP
-  exports, plaintext files, and older copies can expose file contents.
+  records exclude indexed OCR and text excerpts. Previews and downloads
+  decrypt only in memory; decrypted downloads and ZIP exports do not replace
+  encrypted vault records. Plaintext files and exported or older copies can
+  expose file contents outside the vault's lock.
   Protection assumes a trusted OS and renderer. Keep separate backups and
   retain the passphrase needed to decrypt them.
 - Files and backups with the older 310,000-iteration work factor remain
@@ -101,6 +106,10 @@ assessment.
   legacy local encryption** authenticates and re-encrypts local files in
   memory and commits the ciphertext and metadata together. Failed records
   are reported for retry. This local action runs without uploading data.
+- Locking revokes the active unlock session. Pending operations check for
+  revocation before releasing decrypted content, and lock cancels pending
+  content transactions that can still be aborted. Encrypted writes verify
+  the AES-GCM tag before committing the file metadata and bytes together.
 
 ### Desktop and local server
 

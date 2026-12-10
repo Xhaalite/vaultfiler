@@ -13,17 +13,20 @@ export async function migrateLegacyFiles(passphrase: string, signal?: AbortSigna
     try {
       const ciphertext = await localVaultDb.getBlob(file.id);
       if (!ciphertext) throw new Error('File contents are missing.');
-      const plaintext = await decryptBytes(ciphertext, passphrase, meta);
+      const plaintext = await decryptBytes(ciphertext, passphrase, meta, undefined, signal);
       try {
         if (signal?.aborted) break;
         const next = await encryptBytes(plaintext, passphrase);
         if (signal?.aborted) break;
-        await localVaultDb.saveFileWithBlob({ ...file, cryptoMeta: next.meta }, next.ciphertext, file);
+        await localVaultDb.saveFileWithBlob({ ...file, cryptoMeta: next.meta }, next.ciphertext, file, {
+          passphrase, signal,
+        });
         upgraded++;
       } finally {
         new Uint8Array(plaintext).fill(0);
       }
     } catch {
+      if (signal?.aborted) break;
       failed.push(file.name);
     }
   }

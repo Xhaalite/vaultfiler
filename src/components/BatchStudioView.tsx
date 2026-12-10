@@ -10,7 +10,6 @@ import {
   Tag,
   Trash2,
   Type,
-  Unlock,
 } from 'lucide-react';
 import { VaultFile, VaultFolder } from '../types/vault';
 import { computeRenamedFilename, exportBatchZip, RenameConfig } from '../services/batchService';
@@ -21,12 +20,13 @@ interface BatchStudioViewProps {
   folders: VaultFolder[];
   selectedIds: string[];
   passphrase: string | null;
+  unlockSignal: AbortSignal;
   onSetSelectedIds: (ids: string[]) => void;
   onBatchRename: (renames: Array<{ id: string; nextName: string }>) => Promise<void>;
   onBatchTag: (ids: string[], tag: string, mode: 'add' | 'remove') => Promise<void>;
   onBatchMove: (ids: string[], folderId: string | null) => Promise<void>;
   onBatchEncrypt: (ids: string[]) => Promise<void>;
-  onBatchDecrypt: (ids: string[]) => Promise<void>;
+  onBatchDecryptExport: (ids: string[]) => Promise<void>;
   onBatchOcr: (ids: string[]) => Promise<void>;
   onDeleteSelected: () => void;
   onOpenBatchIconPicker: () => void;
@@ -40,12 +40,13 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
   folders,
   selectedIds,
   passphrase,
+  unlockSignal,
   onSetSelectedIds,
   onBatchRename,
   onBatchTag,
   onBatchMove,
   onBatchEncrypt,
-  onBatchDecrypt,
+  onBatchDecryptExport,
   onBatchOcr,
   onDeleteSelected,
   onOpenBatchIconPicker,
@@ -71,6 +72,7 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
     () => files.filter((f) => selectedIds.includes(f.id)),
     [files, selectedIds],
   );
+  const selectedEncryptedFiles = selectedFiles.filter((file) => file.encryptionStatus === 'encrypted');
 
   const toggleId = (id: string) => {
     if (selectedIds.includes(id)) {
@@ -129,7 +131,7 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
     if (selectedFiles.length === 0) return;
     setBusy(true);
     try {
-      const res = await exportBatchZip(selectedFiles, passphrase);
+      const res = await exportBatchZip(selectedFiles, passphrase, undefined, unlockSignal);
       if (res.exportedCount === 0) {
         onNotify('No files exported. Unlock your master passphrase to export encrypted files.', 'error');
       } else if (res.skippedEncrypted > 0) {
@@ -139,6 +141,8 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
       } else {
         onNotify(`Exported ${res.exportedCount} file(s) into ZIP archive.`);
       }
+    } catch {
+      if (!unlockSignal.aborted) onNotify('Unable to export the selected files.', 'error');
     } finally {
       setBusy(false);
     }
@@ -442,7 +446,7 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
               {actionTab === 'crypto' && (
                 <div className="space-y-4">
                   <p className="text-xs text-slate-600 dark:text-slate-400">
-                    Encrypt or decrypt all selected files locally using AES-256-GCM and PBKDF2-SHA256 (310,000 iterations).
+                    Encrypt selected files in the vault, or export decrypted copies without changing their encrypted vault data.
                   </p>
                   <div className="flex flex-wrap gap-3">
                     <button
@@ -464,19 +468,19 @@ export const BatchStudioView: React.FC<BatchStudioViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={selectedFiles.length === 0 || busy}
+                      disabled={selectedEncryptedFiles.length === 0 || busy}
                       onClick={async () => {
                         setBusy(true);
                         try {
-                          await onBatchDecrypt(selectedIds);
+                          await onBatchDecryptExport(selectedIds);
                         } finally {
                           setBusy(false);
                         }
                       }}
                       className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 disabled:opacity-50 cursor-pointer"
                     >
-                      <Unlock className="w-3.5 h-3.5" />
-                      <span>Decrypt Selected ({selectedFiles.length})</span>
+                      <Archive className="w-3.5 h-3.5" />
+                      <span>Export Decrypted ZIP ({selectedEncryptedFiles.length})</span>
                     </button>
                   </div>
                 </div>

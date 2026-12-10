@@ -223,8 +223,7 @@ export async function ensureSeedWorkspace(): Promise<void> {
       syncState: 'local-only',
       syncVersion: 1,
     };
-    await localVaultDb.saveBlob(doc.id, bytes);
-    await localVaultDb.saveFile(fileRecord);
+    await localVaultDb.saveFileWithBlob(fileRecord, bytes, null);
   }
 
   const scanSpecs: Array<{
@@ -323,8 +322,7 @@ export async function ensureSeedWorkspace(): Promise<void> {
       syncState: 'local-only',
       syncVersion: 1,
     };
-    await localVaultDb.saveBlob(scan.id, bytes);
-    await localVaultDb.saveFile(fileRecord);
+    await localVaultDb.saveFileWithBlob(fileRecord, bytes, null);
   }
 
   await localVaultDb.setKv('seeded', true);

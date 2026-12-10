@@ -95,7 +95,15 @@ app.on('browser-window-created', (_event, window) => {
       }
       assert.equal(await window.webContents.executeJavaScript('window.electronAPI.saveGeminiApiKey()'), true);
 
-      const previews = await window.webContents.executeJavaScript(`(async () => {
+      let previews;
+      let decryptedDownloadCount = 0;
+      const cancelDecryptedDownload = (_event, item) => {
+        decryptedDownloadCount++;
+        item.cancel();
+      };
+      session.defaultSession.on('will-download', cancelDecryptedDownload);
+      try {
+        previews = await window.webContents.executeJavaScript(`(async () => {
         const waitFor = async (find) => {
           for (let tries = 0; tries < 100; tries++) {
             const value = find();
@@ -126,13 +134,74 @@ app.on('browser-window-created', (_event, window) => {
         const text = await waitFor(() => document.querySelector('aside pre'));
         const literalMarkup = text.textContent === html;
         const liveMarkup = Boolean(text.closest('aside').querySelector('a[href], iframe, embed, object'));
+        const button = (label) => [...document.querySelectorAll('button')]
+          .find(element => element.textContent.trim() === label);
+        (await waitFor(() => button('Set Master Passphrase'))).click();
+        const inputs = await waitFor(() => {
+          const fields = document.querySelectorAll('input[type="password"]');
+          return fields.length === 2 && fields;
+        });
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        for (const input of inputs) {
+          setValue.call(input, 'Synthetic test passphrase 123!');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        button('Initialize Key').click();
+        await waitFor(() => button('Vault Key Unlocked'));
+        button('Encrypt with AES-256-GCM').click();
+        await waitFor(() => [...document.querySelectorAll('aside')]
+          .some(panel => panel.textContent.includes('AES-256-GCM Active')));
+        await waitFor(() => document.querySelector('aside pre')?.textContent === html);
+        button('Download Decrypted Copy').click();
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const stored = await new Promise((resolve, reject) => {
+          const open = indexedDB.open('vaultfiler_local_v1');
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const storage = open.result;
+            const tx = storage.transaction('files', 'readonly');
+            const request = tx.objectStore('files').getAll();
+            request.onerror = () => reject(request.error);
+            request.onsuccess = () => {
+              const record = request.result.find(file => file.name === 'preview-fixture.html');
+              tx.oncomplete = () => { storage.close(); resolve(record); };
+            };
+            tx.onabort = () => { storage.close(); reject(tx.error); };
+          };
+        });
+        if (stored?.encryptionStatus !== 'encrypted') {
+          throw new Error('Downloading a decrypted copy changed the encrypted vault record.');
+        }
         await focusFile('preview-fixture.svg');
+        button('Encrypt with AES-256-GCM').click();
+        await waitFor(() => [...document.querySelectorAll('aside')]
+          .some(panel => panel.textContent.includes('AES-256-GCM Active')));
         const image = await waitFor(() => {
           const element = document.querySelector('aside img[alt="preview-fixture.svg"]');
           return element?.naturalWidth ? element : null;
         });
+        await focusFile('preview-fixture.html');
+        await waitFor(() => document.querySelector('aside pre')?.textContent === html);
+        button('Vault Key Unlocked').click();
+        await waitFor(() => [...document.querySelectorAll('aside')]
+          .some(panel => panel.textContent.includes('Encrypted payload locked')));
+        if (document.querySelector('aside pre')) throw new Error('Lock left the decrypted preview visible.');
+        await focusFile('preview-fixture.svg');
+        await waitFor(() => [...document.querySelectorAll('aside')]
+          .some(panel => panel.textContent.includes('Encrypted payload locked')));
+        if (document.querySelector('aside img')) throw new Error('Lock left the decrypted image visible.');
+        button('Download Decrypted Copy').click();
+        await waitFor(() => [...document.querySelectorAll('h2')]
+          .some(heading => heading.textContent === 'Unlock Vault Key'));
+        button('Cancel').click();
+        await waitFor(() => ![...document.querySelectorAll('h2')]
+          .some(heading => heading.textContent === 'Unlock Vault Key'));
         return { literalMarkup, liveMarkup, imageWidth: image.naturalWidth };
       })()`);
+      } finally {
+        session.defaultSession.removeListener('will-download', cancelDecryptedDownload);
+      }
+      assert.equal(decryptedDownloadCount, 1, 'Expected one unlocked decrypted-copy download.');
       assert.deepEqual(previews, { literalMarkup: true, liveMarkup: false, imageWidth: 8 });
       assert.equal(previewRequests, 0);
       console.log('PASS: imported HTML remains text and SVG image previews make no embedded requests.');
@@ -179,7 +248,7 @@ app.on('browser-window-created', (_event, window) => {
           const config = { enabled: true, endpointUrl: '/api/sync', workspaceId: 'smoke_workspace' };
           const file = { id: 'smoke_file', name: 'before', updatedAt: 1, syncVersion: 1,
             encryptionStatus: 'plaintext', syncState: 'pending-push' };
-          await db.saveFileWithBlob(file, new Uint8Array([5]).buffer);
+          await db.saveFileWithBlob(file, new Uint8Array([5]).buffer, null);
           await db.enqueueSync(file.id, 'upsert', config);
           const first = (await db.getSyncQueue()).find((entry) => entry.itemId === file.id);
           await db.saveFile({ ...file, name: 'updated', updatedAt: 2, syncVersion: 2 });
@@ -187,8 +256,8 @@ app.on('browser-window-created', (_event, window) => {
           await db.acknowledgeSync(first, file);
           const saved = (await db.getAllFiles()).find((entry) => entry.id === file.id);
           const second = (await db.getSyncQueue()).find((entry) => entry.itemId === file.id);
-          const other = { ...file, id: 'smoke_second_file', updatedAt: 3, syncVersion: 5, encryptionStatus: 'encrypted' };
-          await db.saveFileWithBlob(other, new Uint8Array([9]).buffer);
+          const other = { ...file, id: 'smoke_second_file', updatedAt: 3, syncVersion: 5 };
+          await db.saveFileWithBlob(other, new Uint8Array([9]).buffer, null);
           await db.deleteFileRecords([file.id, other.id, file.id], config);
           await db.acknowledgeSync(second, saved);
           const absent = !(await db.getAllFiles()).some((entry) => entry.id === file.id);
@@ -240,16 +309,66 @@ app.on('browser-window-created', (_event, window) => {
           const explicit = await legacy('legacy_explicit');
           const corrupt = await legacy('legacy_corrupt');
           new Uint8Array(corrupt.bytes)[0] ^= 1;
-          for (const { file, bytes } of [implicit, explicit, corrupt]) await db.saveFileWithBlob(file, bytes);
+          for (const { file, bytes } of [implicit, explicit]) {
+            await db.saveFileWithBlob(file, bytes, null, { passphrase: pass });
+          }
           const missing = await legacy('legacy_missing');
-          await db.saveFile(missing.file);
+          // Seed damaged data through IndexedDB to model records from a previous release.
+          await new Promise((resolve, reject) => {
+            const open = indexedDB.open('vaultfiler_local_v1');
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+              const storage = open.result;
+              const tx = storage.transaction(['files', 'blobs'], 'readwrite');
+              tx.objectStore('files').put(corrupt.file);
+              tx.objectStore('files').put(missing.file);
+              tx.objectStore('blobs').put({ id: corrupt.file.id, data: corrupt.bytes });
+              tx.oncomplete = () => { storage.close(); resolve(); };
+              tx.onabort = () => { storage.close(); reject(tx.error); };
+            };
+          });
           const current = await encryptBytes(payload, pass);
           const currentFile = { ...explicit.file, id: 'current', cryptoMeta: current.meta };
-          await db.saveFileWithBlob(currentFile, current.ciphertext);
+          const altered = current.ciphertext.slice(0);
+          new Uint8Array(altered)[0] ^= 1;
+          for (const [bytes, password] of [
+            [new Uint8Array(64).buffer, pass], [altered, pass], [current.ciphertext, 'wrong passphrase'],
+          ]) {
+            await db.saveFileWithBlob(currentFile, bytes, null, { passphrase: password }).then(
+              () => { throw new Error('Accepted unauthenticated bytes under an encrypted label'); },
+              () => {},
+            );
+          }
+          check(await db.getBlob(currentFile.id) === null, 'Rejected write persisted a blob');
+          await db.saveFile(currentFile).then(
+            () => { throw new Error('Created an encrypted record without a blob'); },
+            () => {},
+          );
+          await db.saveFileWithBlob(currentFile, current.ciphertext, null, { passphrase: pass });
           const plainFile = { ...explicit.file, id: 'plain', encryptionStatus: 'plaintext', cryptoMeta: undefined };
-          await db.saveFileWithBlob(plainFile, payload);
+          await db.saveFileWithBlob(plainFile, payload, null);
+          const controller = new AbortController();
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (...args) {
+            const request = put.apply(this, args);
+            if (this.name === 'blobs') controller.abort();
+            return request;
+          };
+          try {
+            await db.saveFileWithBlob(
+              { ...currentFile, encryptionStatus: 'plaintext', cryptoMeta: undefined },
+              payload, currentFile, { signal: controller.signal },
+            ).then(
+              () => { throw new Error('Committed decrypted bytes after lock'); },
+              error => check(error.name === 'AbortError', 'Expected cancellation on lock'),
+            );
+          } finally {
+            IDBObjectStore.prototype.put = put;
+          }
           const read = async (id) => (await db.getAllFiles()).find(file => file.id === id);
           const same = (first, second) => String(new Uint8Array(first)) === String(new Uint8Array(second));
+          check((await read(currentFile.id)).encryptionStatus === 'encrypted' &&
+            same(await db.getBlob(currentFile.id), current.ciphertext), 'Lock failed to roll back the plaintext write');
           const queueBefore = JSON.stringify(await db.getSyncQueue());
           const wrong = await migrateLegacyFiles('wrong passphrase');
           check(wrong.upgraded === 0 && wrong.failed.length === 4, 'Wrong passphrase upgraded a file');
@@ -269,7 +388,7 @@ app.on('browser-window-created', (_event, window) => {
               'Migration changed sync state');
             check(same(await decryptBytes(stored, pass, saved.cryptoMeta), payload), 'Migrated content changed');
             check(same(await decryptBytes(bytes, pass, file.cryptoMeta), payload), 'Legacy backup no longer decrypts');
-            await db.saveFileWithBlob(file, bytes, file).then(
+            await db.saveFileWithBlob(file, bytes, file, { passphrase: pass }).then(
               () => { throw new Error('Stale transaction replaced migrated ciphertext'); },
               () => {},
             );

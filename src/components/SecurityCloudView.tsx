@@ -23,6 +23,7 @@ import { formatBytes, formatDate } from '../services/seedWorkspace';
 
 interface SecurityCloudViewProps {
   passphrase: string | null;
+  unlockSignal: AbortSignal;
   hasCanary: boolean;
   onOpenLockModal: () => void;
   onLockVault: () => void;
@@ -37,6 +38,7 @@ interface SecurityCloudViewProps {
 
 export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
   passphrase,
+  unlockSignal,
   hasCanary,
   onOpenLockModal,
   onLockVault,
@@ -75,15 +77,17 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
     setMigrating(true);
     setMigrationFailures([]);
     try {
-      const { upgraded, failed } = await migrateLegacyFiles(passphrase, controller.signal);
+      const signal = AbortSignal.any([controller.signal, unlockSignal]);
+      const { upgraded, failed } = await migrateLegacyFiles(passphrase, signal);
+      if (signal.aborted) return;
       await onEncryptionMigrated();
-      if (controller.signal.aborted) return;
+      if (signal.aborted) return;
       setMigrationFailures(failed);
       onNotify(upgraded || failed.length
         ? `Upgraded ${upgraded} local files. ${failed.length} could not be upgraded.`
         : 'No legacy local file encryption to upgrade.', failed.length ? 'error' : 'info');
     } catch {
-      if (!controller.signal.aborted) onNotify('Unable to complete the local encryption upgrade.', 'error');
+      if (!controller.signal.aborted && !unlockSignal.aborted) onNotify('Unable to complete the local encryption upgrade.', 'error');
     } finally {
       migration.current = null;
       setMigrating(false);
@@ -158,7 +162,8 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
     setSyncing(true);
     try {
       await onSaveSyncConfig(draftConfig);
-      const res = await runTwoWayEncryptedSync(draftConfig, passphrase);
+      const res = await runTwoWayEncryptedSync(draftConfig, passphrase, unlockSignal);
+      unlockSignal.throwIfAborted();
       await onSyncCompleted(res.logs);
       setUnscopedDeletes(res.legacyDeletes);
       const manifest = await fetchRemoteManifest(draftConfig);
@@ -169,7 +174,7 @@ export const SecurityCloudView: React.FC<SecurityCloudViewProps> = ({
         onNotify(`Encrypted sync complete. ${res.pushed} pushed, ${res.pulled} pulled, ${res.migrated} upgraded.`);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Sync failed.', 'error');
+      if (!unlockSignal.aborted) onNotify(err instanceof Error ? err.message : 'Sync failed.', 'error');
     } finally {
       setSyncing(false);
     }

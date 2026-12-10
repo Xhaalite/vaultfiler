@@ -48,6 +48,7 @@ export async function isEnvelopeConsistentWithPayload(
       fileVersion >= 1 &&
       envelope.version === fileVersion &&
       /^[a-f0-9]{64}$/.test(file.sha256) &&
+      (file.encryptionStatus === 'encrypted' || file.encryptionStatus === 'plaintext') &&
       (envelope.format === 2 || envelope.checksum === file.sha256)
     );
   }
@@ -123,9 +124,9 @@ export async function testSyncConnection(config: SyncConfig): Promise<{
   }
 }
 
-async function readManifest(config: SyncConfig): Promise<{ items: ManifestItem[]; conditionalWrites: boolean }> {
+async function readManifest(config: SyncConfig, signal?: AbortSignal): Promise<{ items: ManifestItem[]; conditionalWrites: boolean }> {
   const base = config.endpointUrl.replace(/\/+$/, '');
-  const res = await fetch(`${base}/${encodeURIComponent(config.workspaceId)}/manifest`, { cache: 'no-store' });
+  const res = await fetch(`${base}/${encodeURIComponent(config.workspaceId)}/manifest`, { cache: 'no-store', signal });
   if (!res.ok) throw new Error('Failed to fetch encrypted sync manifest.');
   const data = (await res.json()) as { items: ManifestItem[] };
   return {
@@ -142,12 +143,12 @@ function syncContext(workspace: string, id: string, purpose: 'metadata' | 'conte
   return JSON.stringify(['VaultFiler sync v2', workspace, id, purpose]);
 }
 
-async function readLocalContent(file: VaultFile, passphrase: string): Promise<ArrayBuffer> {
+async function readLocalContent(file: VaultFile, passphrase: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const rawBlob = await localVaultDb.getBlob(file.id);
   if (!rawBlob) throw new Error(`Local file data is missing for ${file.id}.`);
   if (file.encryptionStatus !== 'encrypted') return rawBlob;
   if (!file.cryptoMeta) throw new Error(`Local encryption metadata is missing for ${file.id}.`);
-  return decryptBytes(rawBlob, passphrase, file.cryptoMeta);
+  return decryptBytes(rawBlob, passphrase, file.cryptoMeta, undefined, signal);
 }
 
 async function buildEncryptedFileEnvelope(
@@ -155,10 +156,12 @@ async function buildEncryptedFileEnvelope(
   plainBytes: ArrayBuffer,
   passphrase: string,
   workspace: string,
+  signal?: AbortSignal,
 ): Promise<EncryptedSyncEnvelope> {
   if (await sha256Hex(plainBytes) !== file.sha256) {
     throw new Error(`File content does not match its metadata for ${file.id}.`);
   }
+  signal?.throwIfAborted();
   const encryptedPayload = await encryptBytes(
     plainBytes, passphrase, syncContext(workspace, file.id, 'content'),
   );
@@ -171,7 +174,7 @@ async function buildEncryptedFileEnvelope(
     },
   };
   const encryptedMeta = await encryptJson(
-    metadataPayload, passphrase, undefined, syncContext(workspace, file.id, 'metadata'),
+    metadataPayload, passphrase, syncContext(workspace, file.id, 'metadata'),
   );
 
   return {
@@ -197,7 +200,6 @@ async function buildEncryptedFolderEnvelope(
   const encryptedMeta = await encryptJson<SyncedItemPayload>(
     { kind: 'folder', folder },
     passphrase,
-    undefined,
     syncContext(workspace, folder.id, 'metadata'),
   );
   const checksum = await sha256Hex(base64ToArrayBuffer(encryptedMeta.ciphertextB64));
@@ -220,8 +222,9 @@ async function readRemoteRecord(
   id: string,
   workspace: string,
   passphrase: string,
+  signal?: AbortSignal,
 ) {
-  const response = await fetch(url, { cache: 'no-store' });
+  const response = await fetch(url, { cache: 'no-store', signal });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Unable to read sync record ${id}.`);
   const envelope = (await response.json()) as EncryptedSyncEnvelope;
@@ -235,6 +238,7 @@ async function readRemoteRecord(
     envelope.metadataCiphertext, passphrase, envelope.metadataIv, salt,
     current ? PBKDF2_ITERATIONS : LEGACY_PBKDF2_ITERATIONS,
     current ? syncContext(workspace, id, 'metadata') : undefined,
+    signal,
   );
   if (envelope.id !== id || !(await isEnvelopeConsistentWithPayload(envelope, meta))) {
     throw new Error(`Remote envelope metadata mismatch for ${id}.`);
@@ -243,7 +247,7 @@ async function readRemoteRecord(
 }
 
 async function readRemoteContent(
-  envelope: EncryptedSyncEnvelope, file: VaultFile, workspace: string, passphrase: string,
+  envelope: EncryptedSyncEnvelope, file: VaultFile, workspace: string, passphrase: string, signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
   if (!envelope.ciphertext) throw new Error(`Missing encrypted sync content for ${file.id}.`);
   const current = envelope.format === 2;
@@ -254,8 +258,14 @@ async function readRemoteContent(
     iv: envelope.iv,
     salt: envelope.salt,
     encryptedAt: envelope.updatedAt,
-  }, current ? syncContext(workspace, file.id, 'content') : undefined);
-  if (await sha256Hex(plain) !== file.sha256) throw new Error(`Remote checksum mismatch for ${file.id}.`);
+  }, current ? syncContext(workspace, file.id, 'content') : undefined, signal);
+  try {
+    if (await sha256Hex(plain) !== file.sha256) throw new Error(`Remote checksum mismatch for ${file.id}.`);
+    signal?.throwIfAborted();
+  } catch (error) {
+    new Uint8Array(plain).fill(0);
+    throw error;
+  }
   return plain;
 }
 
@@ -266,7 +276,8 @@ function syncFileContentMetadata(file: VaultFile): string {
     .sort(([left], [right]) => left.localeCompare(right)));
 }
 
-export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: string) {
+export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (!config.enabled) throw new Error('Cloud sync is currently disabled.');
   if (!passphrase) throw new Error('Master passphrase is required to encrypt and decrypt sync envelopes.');
   if (!/^[a-zA-Z0-9_-]{8,64}$/.test(config.workspaceId)) {
@@ -276,7 +287,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
   const base = config.endpointUrl.replace(/\/+$/, '');
   const workspace = config.workspaceId;
   const itemUrl = (id: string) => `${base}/${encodeURIComponent(workspace)}/items/${encodeURIComponent(id)}`;
-  const { items: manifest, conditionalWrites } = await readManifest(config);
+  const { items: manifest, conditionalWrites } = await readManifest(config, signal);
   const remoteMap = new Map(manifest.map((item) => [item.id, item]));
   const queue = await localVaultDb.getSyncQueue();
   const scoped = new Map(queue.filter((item) =>
@@ -292,6 +303,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
   let conflicts = 0;
 
   async function mutate(method: 'PUT' | 'DELETE', id: string, remote?: ManifestItem, body?: EncryptedSyncEnvelope) {
+    signal?.throwIfAborted();
     if (!conditionalWrites) {
       conflicts++;
       return false;
@@ -304,7 +316,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
       ? { 'If-Match': remote.mutationTag! }
       : { 'If-None-Match': '*' };
     if (body) headers['Content-Type'] = 'application/json';
-    const response = await fetch(itemUrl(id), { method, headers, body: body && JSON.stringify(body), redirect: 'error' });
+    const response = await fetch(itemUrl(id), { method, headers, body: body && JSON.stringify(body), redirect: 'error', signal });
     if ([409, 412, 428].includes(response.status)) {
       conflicts++;
       return false;
@@ -314,6 +326,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
   }
 
   for (const [id, action] of scoped) {
+    signal?.throwIfAborted();
     if (action.action !== 'delete') continue;
     blocked.add(id);
     const remote = remoteMap.get(id);
@@ -339,6 +352,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
   const pushedIds = new Set<string>();
 
   for (const local of [...localFolders, ...localFiles]) {
+    signal?.throwIfAborted();
     if (blocked.has(local.id)) continue;
     const file = 'syncVersion' in local ? local : undefined;
     const remote = remoteMap.get(local.id);
@@ -352,9 +366,17 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
       conflicts++;
       continue;
     }
-    const envelope = file
-      ? await buildEncryptedFileEnvelope(file, await readLocalContent(file, passphrase), passphrase, workspace)
-      : await buildEncryptedFolderEnvelope(local as VaultFolder, passphrase, workspace);
+    let envelope: EncryptedSyncEnvelope;
+    if (file) {
+      const plain = await readLocalContent(file, passphrase, signal);
+      try {
+        envelope = await buildEncryptedFileEnvelope(file, plain, passphrase, workspace, signal);
+      } finally {
+        if (file.encryptionStatus === 'encrypted') new Uint8Array(plain).fill(0);
+      }
+    } else {
+      envelope = await buildEncryptedFolderEnvelope(local as VaultFolder, passphrase, workspace);
+    }
     if (await mutate('PUT', local.id, remote, envelope)) {
       pushedIds.add(local.id);
       const action = scoped.get(local.id);
@@ -364,6 +386,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
   }
 
   for (const remote of manifest) {
+    signal?.throwIfAborted();
     if (remote.deleted || blocked.has(remote.id) || pushedIds.has(remote.id)) continue;
     const localFile = fileMap.get(remote.id);
     const localFolder = folderMap.get(remote.id);
@@ -376,7 +399,8 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
       (pending?.action === 'upsert' || localFile.syncState === 'pending-push') &&
       localFile.updatedAt === remote.updatedAt && (localFile.syncVersion || 1) === remote.version;
     if (!shouldPull && !mayMigrate && !mayAcknowledge) continue;
-    const record = await readRemoteRecord(itemUrl(remote.id), remote.id, workspace, passphrase);
+    const record = await readRemoteRecord(itemUrl(remote.id), remote.id, workspace, passphrase, signal);
+    signal?.throwIfAborted();
     if (!record) continue;
     const { envelope, meta } = record;
     const pull = shouldPull && ((!localFile && !localFolder) ||
@@ -391,6 +415,7 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
         if (await mutate('PUT', envelope.id, remote, upgraded)) migrated++;
       }
       if (pull) {
+        signal?.throwIfAborted();
         await localVaultDb.saveFolder(meta.folder);
         pulled++;
       }
@@ -398,27 +423,32 @@ export async function runTwoWayEncryptedSync(config: SyncConfig, passphrase: str
       const acknowledge = mayAcknowledge && localFile && envelope.format === 2 &&
         syncFileContentMetadata(meta.file) === syncFileContentMetadata(localFile);
       if (!pull && !migrate && !acknowledge) continue;
-      const plain = await readRemoteContent(envelope, meta.file, workspace, passphrase);
-      if (migrate) {
-        const upgraded = await buildEncryptedFileEnvelope(meta.file, plain, passphrase, workspace);
-        if (await mutate('PUT', envelope.id, remote, upgraded)) migrated++;
-      }
-      if (acknowledge) await localVaultDb.acknowledgeSync(pending, localFile);
-      if (pull) {
-        const encrypted = meta.file.encryptionStatus === 'encrypted'
-          ? await encryptBytes(plain, passphrase)
-          : undefined;
-        await localVaultDb.saveFileWithBlob({
-          ...meta.file,
-          cryptoMeta: encrypted?.meta,
-          syncState: 'synced',
-          lastSyncedAt: Date.now(),
-        }, encrypted?.ciphertext ?? plain, localFile ?? null);
-        pulled++;
+      const plain = await readRemoteContent(envelope, meta.file, workspace, passphrase, signal);
+      try {
+        if (migrate) {
+          const upgraded = await buildEncryptedFileEnvelope(meta.file, plain, passphrase, workspace, signal);
+          if (await mutate('PUT', envelope.id, remote, upgraded)) migrated++;
+        }
+        if (acknowledge) await localVaultDb.acknowledgeSync(pending, localFile);
+        if (pull) {
+          const encrypted = meta.file.encryptionStatus === 'encrypted'
+            ? await encryptBytes(plain, passphrase)
+            : undefined;
+          await localVaultDb.saveFileWithBlob({
+            ...meta.file,
+            cryptoMeta: encrypted?.meta,
+            syncState: 'synced',
+            lastSyncedAt: Date.now(),
+          }, encrypted?.ciphertext ?? plain, localFile ?? null, { passphrase, signal });
+          pulled++;
+        }
+      } finally {
+        new Uint8Array(plain).fill(0);
       }
     }
   }
 
+  signal?.throwIfAborted();
   await localVaultDb.recordSyncCompletion(config);
   const review = conflicts > 0 || legacyDeletes.size > 0;
   const protocolMessage = conditionalWrites ? '' : ' The server supports reads only until upgraded.';

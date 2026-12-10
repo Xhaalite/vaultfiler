@@ -8,6 +8,7 @@ import {
   VaultFile,
   VaultFolder,
 } from '../types/vault';
+import { decryptBytes } from './cryptoService';
 
 const DB_NAME = 'vaultfiler_local_v1';
 const DB_VERSION = 2;
@@ -187,19 +188,37 @@ export const localVaultDb = {
       tx.onabort = () => { db.close(); reject(tx.error ?? new Error('File encryption state changed.')); };
       current.onsuccess = () => {
         const stored = current.result as VaultFile | undefined;
-        if (stored && (stored.encryptionStatus !== file.encryptionStatus ||
+        if (!stored || (stored.encryptionStatus !== file.encryptionStatus ||
             stored.cryptoMeta?.salt !== file.cryptoMeta?.salt ||
             stored.cryptoMeta?.iv !== file.cryptoMeta?.iv)) {
           tx.abort();
           return;
         }
-        files.put(protectFileIndex(file));
+        files.put(protectFileIndex({ ...file, cryptoMeta: stored.cryptoMeta }));
       };
     });
   },
 
-  async saveFileWithBlob(file: VaultFile, data: ArrayBuffer, expected?: VaultFile | null): Promise<void> {
+  async saveFileWithBlob(
+    file: VaultFile, data: ArrayBuffer, expected: VaultFile | null,
+    { passphrase, signal }: { passphrase?: string; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    file = structuredClone(file);
+    if (file.encryptionStatus === 'encrypted') {
+      if (!file.cryptoMeta || !passphrase) throw new Error('Encrypted file writes require authentication.');
+      // Verify the same bytes and metadata that will be committed.
+      data = data.slice(0);
+      const verified = await decryptBytes(data, passphrase, file.cryptoMeta, undefined, signal);
+      new Uint8Array(verified).fill(0);
+    } else if (file.encryptionStatus !== 'plaintext' || file.cryptoMeta) {
+      throw new Error('Invalid file encryption state.');
+    }
     const db = await openDb();
+    if (signal?.aborted) {
+      db.close();
+      signal.throwIfAborted();
+    }
     return new Promise((resolve, reject) => {
       const tx = db.transaction([STORE_FILES, STORE_BLOBS], 'readwrite');
       const files = tx.objectStore(STORE_FILES);
@@ -208,12 +227,16 @@ export const localVaultDb = {
         files.put(protectFileIndex(file));
         blobs.put({ id: file.id, data } satisfies VaultBlobRecord);
       };
-      tx.oncomplete = () => { db.close(); resolve(); };
-      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('File changed during the operation.')); };
-      if (expected === undefined) {
-        write();
-        return;
-      }
+      const cancel = () => {
+        try { tx.abort(); } catch { /* The transaction has already finished. */ }
+      };
+      const close = () => {
+        signal?.removeEventListener('abort', cancel);
+        db.close();
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      tx.oncomplete = () => { close(); resolve(); };
+      tx.onabort = () => { close(); reject(signal?.reason ?? tx.error ?? new Error('File changed during the operation.')); };
       const current = files.get(file.id);
       current.onsuccess = () => {
         const stored = current.result as VaultFile | undefined;
@@ -246,10 +269,6 @@ export const localVaultDb = {
   async getBlob(id: string): Promise<ArrayBuffer | null> {
     const record = await getOne<VaultBlobRecord>(STORE_BLOBS, id);
     return record ? record.data : null;
-  },
-
-  async saveBlob(id: string, data: ArrayBuffer): Promise<void> {
-    await putOne<VaultBlobRecord>(STORE_BLOBS, { id, data });
   },
 
   async getAllFolders(): Promise<VaultFolder[]> {
@@ -304,10 +323,21 @@ export const localVaultDb = {
   },
 
   async appendSyncLog(entry: SyncLogEntry): Promise<SyncLogEntry[]> {
-    const existing = await this.getSyncLogs();
-    const updated = [entry, ...existing].slice(0, 40);
-    await this.setKv('syncLogs', updated);
-    return updated;
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      const store = tx.objectStore(STORE_KV);
+      let updated: SyncLogEntry[] = [];
+      tx.oncomplete = () => { db.close(); resolve(updated); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('Sync log append aborted.')); };
+      const request = store.get('syncLogs');
+      request.onsuccess = () => {
+        const saved = request.result as { value?: SyncLogEntry[] } | undefined;
+        const existing = Array.isArray(saved?.value) ? saved.value : [];
+        updated = [entry, ...existing].slice(0, 40);
+        store.put({ key: 'syncLogs', value: updated });
+      };
+    });
   },
 
   async getSyncQueue(): Promise<SyncQueueItem[]> {

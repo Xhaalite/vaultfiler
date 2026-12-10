@@ -212,7 +212,6 @@ describe('runTwoWayEncryptedSync rollback protection', () => {
     const encryptedMetadata = await encryptJson(
       { kind: 'file', file: authenticatedFile },
       passphrase,
-      undefined,
       context('metadata'),
     );
     return {

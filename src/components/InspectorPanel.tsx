@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useState } from 'react';
 import {
   Download,
   Lock,
@@ -6,7 +6,6 @@ import {
   Plus,
   ScanText,
   Trash2,
-  Unlock,
   X,
 } from 'lucide-react';
 import { VaultFile, VaultFolder } from '../types/vault';
@@ -19,12 +18,12 @@ interface InspectorPanelProps {
   file: VaultFile | null;
   folders: VaultFolder[];
   passphrase: string | null;
+  unlockSignal: AbortSignal;
   onClose: () => void;
   onAddTag: (fileId: string, tag: string) => void;
   onRemoveTag: (fileId: string, tag: string) => void;
   onMoveFolder: (fileId: string, folderId: string | null) => void;
   onEncryptFile: (fileId: string) => void;
-  onDecryptFile: (fileId: string) => void;
   onRunOcr: (fileId: string) => Promise<void>;
   onDownloadFile: (fileId: string) => void;
   onDeleteFile: (fileId: string) => void;
@@ -36,12 +35,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   file,
   folders,
   passphrase,
+  unlockSignal,
   onClose,
   onAddTag,
   onRemoveTag,
   onMoveFolder,
   onEncryptFile,
-  onDecryptFile,
   onRunOcr,
   onDownloadFile,
   onDeleteFile,
@@ -53,7 +52,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [textPreview, setTextPreview] = useState<string | null>(null);
   const [previewLocked, setPreviewLocked] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let active = true;
     let createdObjectUrl: string | null = null;
 
@@ -73,14 +72,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           return;
         }
         try {
-          plainBytes = await decryptBytes(raw, passphrase, file.cryptoMeta);
+          plainBytes = await decryptBytes(raw, passphrase, file.cryptoMeta, undefined, unlockSignal);
         } catch {
-          setPreviewLocked(true);
+          if (active) setPreviewLocked(true);
           return;
         }
       }
 
-      if (!active) return;
+      if (!active || (file.encryptionStatus === 'encrypted' && unlockSignal.aborted)) {
+        if (plainBytes !== raw) new Uint8Array(plainBytes).fill(0);
+        return;
+      }
 
       if (file.category === 'image') {
         const blob = new Blob([plainBytes], { type: file.mimeType || 'image/png' });
@@ -94,17 +96,29 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         const decoded = new TextDecoder().decode(plainBytes.slice(0, 6000));
         setTextPreview(decoded);
       }
+      if (plainBytes !== raw) new Uint8Array(plainBytes).fill(0);
     }
 
     void loadPreview();
 
-    return () => {
+    const clearPreview = () => {
       active = false;
       if (createdObjectUrl) {
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [file, passphrase]);
+    const lockPreview = () => {
+      clearPreview();
+      setPreviewUrl(null);
+      setTextPreview(null);
+      setPreviewLocked(true);
+    };
+    unlockSignal.addEventListener('abort', lockPreview, { once: true });
+    return () => {
+      unlockSignal.removeEventListener('abort', lockPreview);
+      clearPreview();
+    };
+  }, [file, passphrase, unlockSignal]);
 
   if (!file) return null;
 
@@ -156,7 +170,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">
             Preview
           </div>
-          {previewLocked ? (
+          {previewLocked || (file.encryptionStatus === 'encrypted' && (!passphrase || unlockSignal.aborted)) ? (
             <div className="p-5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-center space-y-2">
               <Lock className="w-5 h-5 text-amber-600 dark:text-amber-400 mx-auto" />
               <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
@@ -204,14 +218,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
 
           {file.encryptionStatus === 'encrypted' ? (
-            <button
-              type="button"
-              onClick={() => onDecryptFile(file.id)}
-              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-            >
-              <Unlock className="w-3.5 h-3.5" />
-              <span>Decrypt Local Copy</span>
-            </button>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              The vault copy stays encrypted. Use Download to export a decrypted copy while unlocked.
+            </p>
           ) : (
             <button
               type="button"
@@ -356,7 +365,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Download</span>
+            <span>{file.encryptionStatus === 'encrypted' ? 'Download Decrypted Copy' : 'Download'}</span>
           </button>
 
           <button

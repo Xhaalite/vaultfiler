@@ -25,11 +25,120 @@ import {
   untrustedDocumentText,
 } from '../src/services/assistantContext';
 import { runTwoWayEncryptedSync } from '../src/services/cloudSyncService';
+import { exportBatchZip } from '../src/services/batchService';
+import { exportDecryptedFile } from '../src/services/fileExportService';
+import JSZip from 'jszip';
 import { importDirectory } from '../electron/folderImport';
-import type { SyncConfig, SyncLogEntry, SyncQueueItem, VaultFile } from '../src/types/vault';
+import type {
+  EncryptedSyncEnvelope,
+  SyncConfig,
+  SyncLogEntry,
+  SyncQueueItem,
+  VaultFile,
+} from '../src/types/vault';
 
 const passphrase = 'synthetic vault test passphrase';
 const text = (value: string) => new TextEncoder().encode(value);
+
+test('locking during decryption discards the pending plaintext', async (t) => {
+  const encrypted = await encryptBytes(text('private synthetic document').buffer, passphrase);
+  const session = new AbortController();
+  const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+  let plaintext: ArrayBuffer | undefined;
+  t.mock.method(crypto.subtle, 'decrypt', async (...args: Parameters<SubtleCrypto['decrypt']>) => {
+    plaintext = await decrypt(...args);
+    session.abort();
+    return plaintext;
+  });
+  await assert.rejects(
+    decryptBytes(encrypted.ciphertext, passphrase, encrypted.meta, undefined, session.signal),
+    { name: 'AbortError' },
+  );
+  assert.ok(plaintext && new Uint8Array(plaintext).every((byte) => byte === 0));
+});
+
+test('file, metadata, and canary encryption use separate key derivations even if IVs repeat', async (t) => {
+  const context = 'metadata';
+  const random = crypto.getRandomValues.bind(crypto);
+  t.mock.method(crypto, 'getRandomValues', (bytes: Uint8Array<ArrayBuffer>) =>
+    bytes.length === 12 ? bytes.fill(42) : random(bytes));
+  const [a, b, file, canary] = await Promise.all([
+    encryptJson({ value: 1 }, passphrase, context),
+    encryptJson({ value: 2 }, passphrase, context),
+    encryptBytes(text('synthetic file').buffer, passphrase),
+    createVaultCanary(passphrase),
+  ]);
+  assert.equal(new Set([a.ivB64, b.ivB64, file.meta.iv, canary.iv]).size, 1);
+  assert.equal(new Set([a.saltB64, b.saltB64, file.meta.salt, canary.salt]).size, 4);
+  assert.deepEqual(await decryptJson(a.ciphertextB64, passphrase, a.ivB64, a.saltB64,
+    PBKDF2_ITERATIONS, context), { value: 1 });
+  await assert.rejects(decryptJson(a.ciphertextB64, passphrase, a.ivB64, b.saltB64,
+    PBKDF2_ITERATIONS, context), { name: 'OperationError' });
+});
+
+test('ZIP export skips locked files and cancels when the unlock session ends', async (t) => {
+  const encrypted = await encryptBytes(text('synthetic archive entry').buffer, passphrase);
+  const file = { id: 'private_file', name: 'private.txt', encryptionStatus: 'encrypted',
+    cryptoMeta: encrypted.meta } as VaultFile;
+  t.mock.method(localVaultDb, 'getBlob', async () => encrypted.ciphertext);
+  const createUrl = t.mock.method(URL, 'createObjectURL', () => { throw new Error('Unexpected download'); });
+  assert.deepEqual(await exportBatchZip([file], null), { exportedCount: 0, skippedEncrypted: 1 });
+  const unlock = new AbortController();
+  await assert.rejects(exportBatchZip([file], passphrase, () => unlock.abort(), unlock.signal), { name: 'AbortError' });
+  assert.equal(createUrl.mock.callCount(), 0);
+});
+
+test('single-file export does not download after the original unlock session ends', async (t) => {
+  const encrypted = await encryptBytes(text('synthetic file export').buffer, passphrase);
+  const file = { id: 'private_file', name: 'private.txt', encryptionStatus: 'encrypted',
+    cryptoMeta: encrypted.meta } as VaultFile;
+  const originalUnlock = new AbortController();
+  let currentUnlock = originalUnlock;
+  const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, 'decrypt', async (...args: Parameters<SubtleCrypto['decrypt']>) => {
+    const plaintext = await decrypt(...args);
+    originalUnlock.abort();
+    currentUnlock = new AbortController();
+    return plaintext;
+  });
+  const createUrl = t.mock.method(URL, 'createObjectURL', () => 'blob:unexpected');
+
+  await assert.rejects(
+    exportDecryptedFile(file, encrypted.ciphertext, passphrase, originalUnlock.signal),
+    { name: 'AbortError' },
+  );
+  assert.equal(currentUnlock.signal.aborted, false);
+  assert.equal(createUrl.mock.callCount(), 0);
+});
+
+test('ZIP export does not download after lock and re-unlock during archive generation', async (t) => {
+  const encrypted = await encryptBytes(text('synthetic archive entry').buffer, passphrase);
+  const file = { id: 'private_file', name: 'private.txt', encryptionStatus: 'encrypted',
+    cryptoMeta: encrypted.meta } as VaultFile;
+  t.mock.method(localVaultDb, 'getBlob', async () => encrypted.ciphertext);
+  const originalUnlock = new AbortController();
+  let currentUnlock = originalUnlock;
+  let beginGeneration: () => void = () => {};
+  let finishGeneration: () => void = () => {};
+  const generationStarted = new Promise<void>((resolve) => { beginGeneration = resolve; });
+  const generationGate = new Promise<void>((resolve) => { finishGeneration = resolve; });
+  t.mock.method(JSZip.prototype, 'generateAsync', async () => {
+    beginGeneration();
+    await generationGate;
+    return new Blob();
+  });
+  const createUrl = t.mock.method(URL, 'createObjectURL', () => 'blob:unexpected');
+
+  const exportPromise = exportBatchZip([file], passphrase, undefined, originalUnlock.signal);
+  await generationStarted;
+  originalUnlock.abort();
+  currentUnlock = new AbortController();
+  finishGeneration();
+
+  await assert.rejects(exportPromise, { name: 'AbortError' });
+  assert.equal(currentUnlock.signal.aborted, false);
+  assert.equal(createUrl.mock.callCount(), 0);
+});
 
 async function legacyFixture(plaintext: string, nonce = 9) {
   const salt = new Uint8Array(16).fill(5);
@@ -68,7 +177,7 @@ test('new encryption uses bounded work factors and authenticates context and cip
   const bytes = text('content');
   const first = await encryptBytes(bytes.buffer, passphrase, 'workspace-a');
   const second = await encryptBytes(bytes.buffer, passphrase, 'workspace-a');
-  const metadata = await encryptJson({ name: 'fixture' }, passphrase, undefined, 'metadata');
+  const metadata = await encryptJson({ name: 'fixture' }, passphrase, 'metadata');
   assert.equal(first.meta.iterations, PBKDF2_ITERATIONS);
   assert.notEqual(first.meta.iv, second.meta.iv);
   assert.notEqual(first.meta.salt, second.meta.salt);
@@ -215,6 +324,44 @@ test('standalone API defaults to disabled and challenges unauthenticated configu
   });
 });
 
+test('sync mutations require authentication before they can change persisted state', async () => {
+  const workspace = '/api/sync/workspace_security';
+  const item = workspace + '/items/file_security';
+  const manifest = workspace + '/manifest';
+  const envelope = {
+    id: 'file_security', version: 1, updatedAt: 1, checksum: 'a'.repeat(64),
+    iv: 'AAAAAAAAAAAAAAAA', salt: 'AAAAAAAAAAAAAAAAAAAAAA==',
+    metadataCiphertext: 'AAAAAAAAAAAAAAAAAAAAAA==', metadataIv: 'AAAAAAAAAAAAAAAA',
+    metadataSalt: 'AAAAAAAAAAAAAAAAAAAAAA==', format: 2,
+  };
+  const writeHeaders = { 'Content-Type': 'application/json', 'If-None-Match': '*' };
+  for (const desktop of [false, true]) {
+    await withServer(desktop, token, async (url) => {
+      const credentials = (value: string): Record<string, string> => desktop
+        ? { 'X-VaultFiler-Token': value }
+        : { Authorization: 'Basic ' + Buffer.from(`vaultfiler:${value}`).toString('base64') };
+      const authenticated = credentials(token);
+      const put = (headers: Record<string, string>, record = envelope) =>
+        fetch(url + item, { method: 'PUT', headers, body: JSON.stringify(record) });
+      for (const rejected of [{}, credentials('x'.repeat(token.length))]) {
+        assert.equal((await fetch(url + workspace + '/test', { method: 'POST', headers: rejected })).status, 401);
+        assert.equal((await put({ ...writeHeaders, ...rejected })).status, 401);
+      }
+      assert.equal((await fetch(url + item, { headers: authenticated })).status, 404);
+      assert.equal((await put({ ...writeHeaders, ...authenticated })).status, 200);
+      const snapshot = async () => (await (await fetch(url + manifest, { headers: authenticated })).json()).items[0];
+      const before = await snapshot();
+      for (const rejected of [{}, credentials('x'.repeat(token.length))]) {
+        const headers = { ...rejected, 'If-Match': before.mutationTag };
+        assert.equal((await put({ ...headers, 'Content-Type': 'application/json' },
+          { ...envelope, version: 2, updatedAt: 2 })).status, 401);
+        assert.equal((await fetch(url + item, { method: 'DELETE', headers })).status, 401);
+      }
+      assert.deepEqual(await snapshot(), before);
+    });
+  }
+});
+
 
 test('desktop import rejects hard links and oversized files and skips a junction', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vaultfiler-import-'));
@@ -251,7 +398,7 @@ test('desktop import stops when the selected directory identity changes', async 
     let checks = 0;
     context.mock.method(fs.promises, 'lstat', async (target: string) => {
       const stat = await lstat(target);
-      if (target === canonical && ++checks === 3) stat.ino += 1;
+      if (target === canonical && ++checks === 3) stat.ino = stat.ino === 0 ? 1 : 0;
       return stat;
     });
     await assert.rejects(importDirectory(canonical), /Folder changed during import/);
@@ -408,7 +555,7 @@ test('a retried sync acknowledges the exact authenticated file already stored', 
   const acknowledged = stubVault(context, [pending], [file]);
   const scope = (purpose: string) => JSON.stringify(['VaultFiler sync v2', syncConfig.workspaceId, file.id, purpose]);
   const contentRecord = await encryptBytes(content.buffer, passphrase, scope('content'));
-  const metadata = await encryptJson({ kind: 'file', file }, passphrase, undefined, scope('metadata'));
+  const metadata = await encryptJson({ kind: 'file', file }, passphrase, scope('metadata'));
   const envelope = {
     format: 2, id: file.id, updatedAt: file.updatedAt, version: file.syncVersion,
     checksum: await sha256Hex(contentRecord.ciphertext), ciphertext: arrayBufferToBase64(contentRecord.ciphertext),
@@ -425,4 +572,94 @@ test('a retried sync acknowledges the exact authenticated file already stored', 
   assert.equal(result.pushed, 0);
   assert.equal(acknowledged.mock.callCount(), 1);
   assert.deepEqual(acknowledged.mock.calls[0].arguments, [pending, file]);
+});
+
+test('a canceled sync write reconciles the committed revision without acknowledging a newer one', async (context) => {
+  const committedContent = text('committed before the response was lost');
+  const newerContent = text('newer local revision');
+  const committedFile = {
+    id: 'file_canceled', name: 'committed.txt', folderId: null, mimeType: 'text/plain',
+    extension: 'txt', category: 'document', size: committedContent.byteLength, createdAt: 100,
+    updatedAt: 300, tags: [], starred: false,
+    sha256: await sha256Hex(committedContent.buffer), syncState: 'pending-push',
+    encryptionStatus: 'plaintext', syncVersion: 4,
+  } as VaultFile;
+  const newerFile = {
+    id: 'file_newer', name: 'newer.txt', folderId: null, mimeType: 'text/plain',
+    extension: 'txt', category: 'document', size: newerContent.byteLength, createdAt: 100,
+    updatedAt: 500, tags: [], starred: false,
+    sha256: await sha256Hex(newerContent.buffer), syncState: 'pending-push',
+    encryptionStatus: 'plaintext', syncVersion: 6,
+  } as VaultFile;
+  const committedAction = {
+    id: 'scope-canceled', itemId: committedFile.id, workspaceId: syncConfig.workspaceId,
+    endpointUrl: syncConfig.endpointUrl, action: 'upsert' as const,
+    mutationId: 'canceled-generation', queuedAt: 1,
+  };
+  const newerAction = {
+    id: 'scope-newer', itemId: newerFile.id, workspaceId: syncConfig.workspaceId,
+    endpointUrl: syncConfig.endpointUrl, action: 'upsert' as const,
+    mutationId: 'newer-generation', queuedAt: 2,
+  };
+  const acknowledged = stubVault(context, [committedAction, newerAction], [committedFile, newerFile]);
+  context.mock.method(localVaultDb, 'getBlob', async (id: string) =>
+    id === committedFile.id ? committedContent.buffer : newerContent.buffer);
+
+  const canceledRequest = new AbortController();
+  let committedEnvelope: EncryptedSyncEnvelope | undefined;
+  let manifestReads = 0;
+  const putIds: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (input.endsWith('/manifest')) {
+      manifestReads++;
+      const items = committedEnvelope && manifestReads > 1
+        ? [
+          {
+            id: committedEnvelope.id, version: committedEnvelope.version,
+            updatedAt: committedEnvelope.updatedAt, checksum: committedEnvelope.checksum,
+            format: 2, mutationTag: syntheticTag, byteLength: 1,
+          },
+          {
+            id: newerFile.id, version: newerFile.syncVersion - 1, updatedAt: newerFile.updatedAt - 1,
+            format: 2, mutationTag: syntheticTag, byteLength: 1,
+          },
+        ]
+        : [];
+      return Response.json({ items }, { headers: protocolHeaders });
+    }
+
+    if (init?.method === 'PUT') {
+      const envelope = JSON.parse(String(init.body)) as EncryptedSyncEnvelope;
+      putIds.push(envelope.id);
+      if (envelope.id === committedFile.id && !committedEnvelope) {
+        committedEnvelope = envelope;
+        canceledRequest.abort();
+        throw new DOMException('Response lost after server commit.', 'AbortError');
+      }
+      if (envelope.id === newerFile.id) return new Response(null, { status: 412 });
+      throw new Error(`Unexpected write for ${envelope.id}.`);
+    }
+
+    if (input.includes('/items/')) {
+      if (!committedEnvelope || !input.endsWith(committedFile.id)) {
+        throw new Error(`Unexpected sync record read for ${input}.`);
+      }
+      return Response.json(committedEnvelope);
+    }
+
+    throw new Error(`Unexpected sync request: ${input}.`);
+  });
+
+  await assert.rejects(
+    runTwoWayEncryptedSync(syncConfig, passphrase, canceledRequest.signal),
+    { name: 'AbortError' },
+  );
+  assert.equal(acknowledged.mock.callCount(), 0);
+
+  const result = await runTwoWayEncryptedSync(syncConfig, passphrase);
+  assert.equal(result.pushed, 0);
+  assert.equal(result.conflicts, 1);
+  assert.deepEqual(putIds, [committedFile.id, newerFile.id]);
+  assert.equal(acknowledged.mock.callCount(), 1);
+  assert.deepEqual(acknowledged.mock.calls[0].arguments, [committedAction, committedFile]);
 });

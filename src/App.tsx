@@ -25,6 +25,7 @@ import {
   localVaultDb,
 } from './services/localVaultDb';
 import { exportBatchZip } from './services/batchService';
+import { exportDecryptedFile } from './services/fileExportService';
 import { runOfflineOcr } from './services/ocrService';
 import {
   clearGeminiApiKey as clearSavedGeminiApiKey,
@@ -520,7 +521,6 @@ export default function App() {
     const raw = await localVaultDb.getBlob(fileId);
     if (!raw) return;
 
-    let bytes = raw;
     if (target.encryptionStatus === 'encrypted') {
       if (!passphrase || !target.cryptoMeta) {
         setLockModalOpen(true);
@@ -528,19 +528,15 @@ export default function App() {
         return;
       }
       try {
-        bytes = await decryptBytes(raw, passphrase, target.cryptoMeta, undefined, unlockSignal);
-        if (unlockSignal.aborted) {
-          new Uint8Array(bytes).fill(0);
-          return;
-        }
+        await exportDecryptedFile(target, raw, passphrase, unlockSignal);
       } catch {
         if (!unlockSignal.aborted) notify('Unable to decrypt file with current passphrase.', 'error');
         return;
       }
+      return;
     }
 
-    const blob = new Blob([bytes], { type: target.mimeType || 'application/octet-stream' });
-    if (target.encryptionStatus === 'encrypted') new Uint8Array(bytes).fill(0);
+    const blob = new Blob([raw], { type: target.mimeType || 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
