@@ -6,6 +6,32 @@
 - **No unrequested dependencies:** Prefer standard library APIs and packages already in `package.json`. Ask before adding new dependencies.
 - **Explicit over clever:** Favor readable, straightforward control flow and narrow interfaces over dense one-liners or generic framework wrappers.
 
+## Security Principles
+
+- **Security first:** Assume all external inputs, network communications, local storage, and execution environments are potentially insecure. Validate rigorously and enforce least privilege consistently. Keep sensitive data encrypted at all times and regularly update dependencies to patch security vulnerabilities.
+- **Assume compromise:** Treat all code, dependencies, and environments as potentially compromised and review accordingly.
+- **Least privilege:** Always grant the minimum necessary permissions for code execution, data access, and network communication.
+- **Defense in depth:** Layer security controls to mitigate potential failures at any single point.
+- **Continuous vigilance:** Regularly review, audit, and update security measures to address emerging threats and vulnerabilities.
+- **Enforce invariants:** Rigorously enforce code and data invariants throughout the system to prevent unexpected states and security issues.
+- **Assume all inputs are untrusted:** Treat all external inputs as potentially malicious and validate them thoroughly before use.
+- **Keep sensitive data encrypted:** Always encrypt sensitive data at rest and in transit, and manage encryption keys securely.
+- **Regularly update dependencies:** Keep all dependencies up to date to patch known security vulnerabilities.
+- **Assume all code and dependencies are potentially compromised:** Review and validate all code and third-party dependencies as if they could be malicious.
+- **Assume all external inputs are potentially malicious:** Treat all inputs from users, APIs, and other external sources as untrusted and validate them rigorously.
+- **Assume all network communications are potentially insecure:** Validate and sanitize all data received over the network, and use secure protocols for transmission.
+- **Assume all local storage is potentially insecure:** Encrypt sensitive data stored locally and validate it upon retrieval.
+- **Assume all execution environments are potentially compromised:** Minimize trust in the runtime environment and enforce security boundaries consistently.
+- **Assume all logging and monitoring systems are potentially compromised:** Do not log sensitive data in plaintext and validate the integrity of monitoring systems regularly.
+- **Assume all build and deployment pipelines are potentially compromised:** Securely manage secrets, validate artifacts, and enforce integrity checks throughout the CI/CD process.
+- **Assume all third-party services are potentially compromised:** Treat integrations with external services as untrusted, validate responses, and enforce strict access controls.
+- **Assume all user interactions are potentially malicious:** Validate and sanitize all user inputs, and enforce strict authorization and authentication checks.
+- **Assume all system boundaries are potentially insecure:** Treat all interactions across system boundaries (APIs, services, storage) as untrusted and validate rigorously.
+- **Assume all configuration and environment variables are potentially compromised:** Validate and sanitize all configuration inputs and environment variables before use, and avoid hardcoding sensitive information.
+- **Assume all file system interactions are potentially insecure:** Validate paths, enforce strict access controls, and avoid writing sensitive data to insecure locations.
+- **Assume all inter-process communications are potentially insecure:** Validate and sanitize all data exchanged between processes, and enforce strict access controls and authentication.
+- **Assume all cryptographic operations are potentially insecure:** Use well-vetted cryptographic libraries, validate inputs and outputs, and manage keys securely.
+
 ## TypeScript & Type Safety
 
 - Treat `strict: true` (and `noUncheckedIndexedAccess` if enabled) as non-negotiable.
