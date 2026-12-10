@@ -24,6 +24,7 @@ import {
   DEFAULT_UI_SETTINGS,
   localVaultDb,
 } from './services/localVaultDb';
+import { exportBatchZip } from './services/batchService';
 import { runOfflineOcr } from './services/ocrService';
 import {
   clearGeminiApiKey as clearSavedGeminiApiKey,
@@ -70,6 +71,8 @@ export default function App() {
 
   // Master passphrase held strictly in React memory (never persisted)
   const [passphrase, setPassphrase] = useState<string | null>(null);
+  const unlockController = useRef(new AbortController());
+  const unlockSignal = unlockController.current.signal;
 
   // Navigation & Explorer State
   const [activeTab, setActiveTab] = useState<ActiveTab>('explorer');
@@ -302,7 +305,7 @@ export default function App() {
         syncVersion: 1,
       };
 
-      await localVaultDb.saveFileWithBlob(record, bytes);
+      await localVaultDb.saveFileWithBlob(record, bytes, null);
       await markModifiedForSync(id, 'upsert');
     }
 
@@ -369,7 +372,9 @@ export default function App() {
       syncVersion: 1,
     };
 
-    await localVaultDb.saveFileWithBlob(record, storedBytes);
+    await localVaultDb.saveFileWithBlob(record, storedBytes, null, payload.encryptImmediately
+      ? { passphrase: passphrase ?? undefined, signal: unlockSignal }
+      : undefined);
     await markModifiedForSync(id, 'upsert');
     await refreshFromDb();
     setFocusedFileId(id);
@@ -414,6 +419,7 @@ export default function App() {
     if (!existing) {
       const canary = await createVaultCanary(candidate);
       await localVaultDb.saveVaultCanary(canary);
+      if (unlockSignal.aborted) return false;
       setPassphrase(candidate);
       setHasCanary(true);
       return true;
@@ -424,9 +430,17 @@ export default function App() {
     if (existing.iterations !== PBKDF2_ITERATIONS) {
       await localVaultDb.saveVaultCanary(await createVaultCanary(candidate));
     }
+    if (unlockSignal.aborted) return false;
     setPassphrase(candidate);
     notify('Vault key unlocked in memory.');
     return true;
+  };
+
+  const lockVault = () => {
+    unlockController.current.abort();
+    unlockController.current = new AbortController();
+    setPassphrase(null);
+    notify('Vault locked.');
   };
 
   const handleEncryptFile = async (fileId: string) => {
@@ -449,41 +463,12 @@ export default function App() {
         updatedAt: Date.now(),
         syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
         syncVersion: target.syncVersion + 1,
-      }, ciphertext, target);
+      }, ciphertext, target, { passphrase, signal: unlockSignal });
       await markModifiedForSync(fileId, 'upsert');
       await refreshFromDb();
       notify(`Encrypted "${target.name}" with AES-256-GCM.`);
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Unable to encrypt the file.', 'error');
-    }
-  };
-
-  const handleDecryptFile = async (fileId: string) => {
-    if (!passphrase) {
-      setLockModalOpen(true);
-      notify('Unlock your master passphrase to decrypt files.', 'error');
-      return;
-    }
-    const target = files.find((f) => f.id === fileId);
-    if (!target || target.encryptionStatus !== 'encrypted' || !target.cryptoMeta) return;
-    const raw = await localVaultDb.getBlob(fileId);
-    if (!raw) return;
-
-    try {
-      const plain = await decryptBytes(raw, passphrase, target.cryptoMeta);
-      await localVaultDb.saveFileWithBlob({
-        ...target,
-        encryptionStatus: 'plaintext',
-        cryptoMeta: undefined,
-        updatedAt: Date.now(),
-        syncState: syncConfig.enabled ? 'pending-push' : target.syncState,
-        syncVersion: target.syncVersion + 1,
-      }, plain, target);
-      await markModifiedForSync(fileId, 'upsert');
-      await refreshFromDb();
-      notify(`Decrypted local copy of "${target.name}".`);
-    } catch {
-      notify('Decryption failed. Ensure the correct master passphrase is unlocked.', 'error');
     }
   };
 
@@ -543,14 +528,19 @@ export default function App() {
         return;
       }
       try {
-        bytes = await decryptBytes(raw, passphrase, target.cryptoMeta);
+        bytes = await decryptBytes(raw, passphrase, target.cryptoMeta, undefined, unlockSignal);
+        if (unlockSignal.aborted) {
+          new Uint8Array(bytes).fill(0);
+          return;
+        }
       } catch {
-        notify('Unable to decrypt file with current passphrase.', 'error');
+        if (!unlockSignal.aborted) notify('Unable to decrypt file with current passphrase.', 'error');
         return;
       }
     }
 
     const blob = new Blob([bytes], { type: target.mimeType || 'application/octet-stream' });
+    if (target.encryptionStatus === 'encrypted') new Uint8Array(bytes).fill(0);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -705,14 +695,29 @@ export default function App() {
     }
   };
 
-  const handleBatchDecrypt = async (ids: string[]) => {
+  const handleBatchDecryptExport = async (ids: string[]) => {
     if (!passphrase) {
       setLockModalOpen(true);
       notify('Unlock your master passphrase first.', 'error');
       return;
     }
-    for (const id of ids) {
-      await handleDecryptFile(id);
+    const encryptedFiles = files.filter((file) =>
+      ids.includes(file.id) && file.encryptionStatus === 'encrypted',
+    );
+    if (encryptedFiles.length === 0) {
+      notify('Select encrypted files to export decrypted copies.', 'error');
+      return;
+    }
+
+    try {
+      const result = await exportBatchZip(encryptedFiles, passphrase, undefined, unlockSignal);
+      if (result.exportedCount === 0) {
+        notify('No files exported. Check that the selected files can be decrypted.', 'error');
+      } else {
+        notify(`Exported ${result.exportedCount} decrypted file(s) in a ZIP. Vault copies remain encrypted.`);
+      }
+    } catch {
+      if (!unlockSignal.aborted) notify('Unable to export decrypted files.', 'error');
     }
   };
 
@@ -812,10 +817,7 @@ export default function App() {
           vaultUnlocked={Boolean(passphrase)}
           hasCanary={hasCanary}
           onOpenLockModal={() => setLockModalOpen(true)}
-          onLockVault={() => {
-            setPassphrase(null);
-            notify('Vault key cleared from memory.');
-          }}
+          onLockVault={lockVault}
           syncConfig={syncConfig}
           pendingSyncCount={pendingSyncCount}
           onOpenCloudSettings={() => setActiveTab('cloud-security')}
@@ -884,12 +886,12 @@ export default function App() {
               file={focusedFile}
               folders={folders}
               passphrase={passphrase}
+              unlockSignal={unlockSignal}
               onClose={() => setFocusedFileId(null)}
               onAddTag={handleAddTag}
               onRemoveTag={handleRemoveTag}
               onMoveFolder={handleMoveFolder}
               onEncryptFile={handleEncryptFile}
-              onDecryptFile={handleDecryptFile}
               onRunOcr={handleRunOcr}
               onDownloadFile={handleDownloadFile}
               onDeleteFile={(id) => requestFileDeletion([id])}
@@ -916,12 +918,13 @@ export default function App() {
             folders={folders}
             selectedIds={selectedIds}
             passphrase={passphrase}
+            unlockSignal={unlockSignal}
             onSetSelectedIds={setSelectedIds}
             onBatchRename={handleBatchRename}
             onBatchTag={handleBatchTag}
             onBatchMove={handleBatchMove}
             onBatchEncrypt={handleBatchEncrypt}
-            onBatchDecrypt={handleBatchDecrypt}
+            onBatchDecryptExport={handleBatchDecryptExport}
             onBatchOcr={handleBatchOcr}
             onDeleteSelected={() => requestFileDeletion(selectedIds)}
             onOpenBatchIconPicker={() => setIconTarget({ kind: 'batch', ids: selectedIds })}
@@ -938,13 +941,11 @@ export default function App() {
         ) : (
           <SecurityCloudView
             passphrase={passphrase}
+            unlockSignal={unlockSignal}
             hasCanary={hasCanary}
             onEncryptionMigrated={refreshFromDb}
             onOpenLockModal={() => setLockModalOpen(true)}
-            onLockVault={() => {
-              setPassphrase(null);
-              notify('Vault key cleared from memory.');
-            }}
+            onLockVault={lockVault}
             syncConfig={syncConfig}
             onSaveSyncConfig={async (cfg) => {
               setSyncConfig(cfg);
