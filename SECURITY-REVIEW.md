@@ -1,5 +1,33 @@
 # Security Review For Transparency
 
+## 2026-12-14 audit
+
+The review covered the Electron renderer and utility-process boundary, loopback
+authentication, stored sync data, encryption and lock behavior, document import
+and export, and the assistant's document consent flow.
+
+| Finding | Remediation |
+| --- | --- |
+| Vault filenames can become unsafe ZIP extraction paths or collide in the archive. | Export uses portable leaf names, handles reserved Windows names, and assigns unique names even on case-insensitive filesystems. Folder paths are flattened in the archive. |
+| Development asset serving can expose stored sync envelopes outside the authenticated API. | Vite denies the default sync directory and sync record names, including temporary write files. Its existing secret-file restrictions are retained. |
+| Sync routes trusted parsed files on disk and could allocate memory for arbitrarily large records. | Reads use a bounded file descriptor, check file identity and record shape, and omit invalid records from manifests. Direct reads fail with a generic error. Valid legacy envelopes, current envelopes, tombstones, and revision tags remain compatible. |
+
+The lockfile upgrades Vite, the Vite React plugin, and tsx within the existing
+version ranges. The update adds no package names and requires no new lifecycle
+script permissions.
+
+The 36-test suite, TypeScript check, production build, Electron bundle builds,
+and Windows Electron smoke tests passed. The smoke fixture disables background
+timer throttling for its hidden window so that renderer polling stays reliable.
+Both the full and production-only npm audits reported zero known vulnerabilities.
+
+The sync service still depends on the operating system to protect the storage
+directory and its ancestors from concurrent replacement by other local processes.
+This audit used synthetic vault data and exercised the assistant credential and
+consent boundaries without sending documents to Gemini.
+
+## 2026-12-09 review
+
 **Date:** 2026-12-09  
 **Scope:** Pending encryption, locking, nonce, sync-authentication, and encrypted-storage changes.
 
