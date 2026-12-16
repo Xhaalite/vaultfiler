@@ -1,7 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import dotenv from 'dotenv';
-import express, { type Request, type Response } from 'express';
+import express, { type ErrorRequestHandler, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -36,10 +36,17 @@ const MAX_WORKSPACES = 32;
 const MAX_WORKSPACE_RECORDS = 2000;
 const MAX_WORKSPACE_TOMBSTONES = 20_000;
 const MAX_WORKSPACE_BYTES = 256 * 1024 * 1024;
+const MAX_SYNC_BODY_BYTES = 32 * 1024 * 1024;
+// Earlier servers added a deletion flag and normalized revision numbers after parsing.
+const MAX_SYNC_RECORD_BYTES = MAX_SYNC_BODY_BYTES + 64;
+const TOMBSTONE_FIELDS = ['id', 'version', 'updatedAt', 'deleted'];
+const ENVELOPE_FIELDS = new Set<PropertyKey>([
+  ...TOMBSTONE_FIELDS, 'checksum', 'iv', 'salt', 'metadataCiphertext', 'metadataIv',
+  'format', 'metadataSalt', 'ciphertext',
+]);
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-interface EncryptedSyncEnvelope {
-  format?: 2;
-  metadataSalt?: string;
+type EncryptedSyncEnvelope = {
   id: string;
   version: number;
   updatedAt: number;
@@ -50,7 +57,7 @@ interface EncryptedSyncEnvelope {
   metadataCiphertext: string;
   metadataIv: string;
   ciphertext?: string;
-}
+} & ({ format?: undefined; metadataSalt?: undefined } | { format: 2; metadataSalt: string });
 
 function ensureSyncRoot(): void {
   if (!fs.existsSync(SYNC_ROOT)) {
@@ -137,14 +144,100 @@ function syncRecordTag(raw: string): string {
   return `"${createHash('sha256').update(raw).digest('hex')}"`;
 }
 
-function readSyncRecord(itemPath: string): { record: StoredSyncRecord; tag: string } | null {
+function readSyncRecord(itemPath: string): { record: StoredSyncRecord; tag: string; byteLength: number } | null {
+  let fd: number;
   try {
-    const raw = fs.readFileSync(itemPath, 'utf8');
-    return { record: JSON.parse(raw) as StoredSyncRecord, tag: syncRecordTag(raw) };
+    fd = fs.openSync(itemPath, fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
+  try {
+    const stat = fs.fstatSync(fd);
+    const current = fs.lstatSync(itemPath);
+    if (!stat.isFile() || stat.nlink !== 1 || !current.isFile() ||
+        stat.dev !== current.dev || stat.ino !== current.ino || stat.size > MAX_SYNC_RECORD_BYTES) {
+      throw new Error('Invalid stored sync record.');
+    }
+    const data = Buffer.alloc(stat.size + 1);
+    let offset = 0;
+    while (offset < data.length) {
+      const count = fs.readSync(fd, data, offset, data.length - offset, offset);
+      if (count === 0) break;
+      offset += count;
+    }
+    if (offset !== stat.size) throw new Error('Stored sync record changed during read.');
+    const raw = data.toString('utf8', 0, offset);
+    const itemId = path.basename(itemPath, '.enc.json');
+    const record = parseSyncRecord(JSON.parse(raw), itemId);
+    if (!record) throw new Error('Invalid stored sync record.');
+    return { record, tag: syncRecordTag(raw), byteLength: offset };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseBase64(value: unknown, minBytes: number, maxBytes = minBytes): string | null {
+  if (typeof value !== 'string' || value.length % 4 !== 0 ||
+      value.length < 4 * Math.ceil(minBytes / 3) || value.length > 4 * Math.ceil(maxBytes / 3)) return null;
+
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  const end = value.length - padding;
+  const bytes = value.length / 4 * 3 - padding;
+  if (bytes < minBytes || bytes > maxBytes || /[^A-Za-z0-9+/]/.test(value.slice(0, end))) return null;
+
+  // Canonical Base64 has zero unused bits in its final sextet.
+  const last = BASE64_ALPHABET.indexOf(value.charAt(end - 1));
+  if ((padding === 2 && (last & 15) !== 0) || (padding === 1 && (last & 3) !== 0)) return null;
+  return value;
+}
+
+function parseSyncRecord(value: unknown, itemId: string): StoredSyncRecord | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !SAFE_ITEM_ID.test(itemId)) return null;
+
+  // Read only own data properties from the parsed JSON.
+  const read = (field: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field);
+    return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  };
+  const version = read('version');
+  const updatedAt = read('updatedAt');
+  const deleted = read('deleted');
+  if (read('id') !== itemId ||
+      typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1 ||
+      typeof updatedAt !== 'number' || !Number.isSafeInteger(updatedAt) || updatedAt < 0) return null;
+
+  const revision = { id: itemId, version, updatedAt };
+  const fields = Reflect.ownKeys(value);
+  if (deleted === true && fields.length === TOMBSTONE_FIELDS.length &&
+      TOMBSTONE_FIELDS.every((field) => Object.hasOwn(value, field))) {
+    return { ...revision, deleted };
+  }
+  if (!fields.every((field) => ENVELOPE_FIELDS.has(field)) ||
+      (Object.hasOwn(value, 'deleted') && typeof deleted !== 'boolean')) return null;
+
+  const checksum = read('checksum');
+  const iv = parseBase64(read('iv'), 12);
+  const salt = parseBase64(read('salt'), 16);
+  const metadataIv = parseBase64(read('metadataIv'), 12);
+  // GCM ciphertext includes a 16-byte authentication tag, even for empty plaintext.
+  const metadataCiphertext = parseBase64(read('metadataCiphertext'), 16, MAX_SYNC_BODY_BYTES);
+  const ciphertext = parseBase64(read('ciphertext'), 16, MAX_SYNC_BODY_BYTES);
+  if (typeof checksum !== 'string' || checksum.length !== 64 || /[^a-f0-9]/.test(checksum) ||
+      !iv || !salt || !metadataIv || !metadataCiphertext ||
+      (Object.hasOwn(value, 'ciphertext') && !ciphertext)) return null;
+
+  const envelope = {
+    ...revision, checksum, iv, salt, metadataIv, metadataCiphertext,
+    ...(typeof deleted === 'boolean' ? { deleted } : {}),
+    ...(ciphertext ? { ciphertext } : {}),
+  };
+  const format = read('format');
+  if (!Object.hasOwn(value, 'format') && !Object.hasOwn(value, 'metadataSalt')) return envelope;
+  if (format !== 2) return null;
+  const metadataSalt = parseBase64(read('metadataSalt'), 16);
+  return metadataSalt ? { ...envelope, format, metadataSalt } : null;
 }
 
 function checkSyncCondition(req: Request, res: Response, current: ReturnType<typeof readSyncRecord>): boolean {
@@ -169,34 +262,6 @@ function writeSyncRecord(itemPath: string, serialized: string): void {
   } finally {
     fs.rmSync(tempPath, { force: true });
   }
-}
-
-function isValidEnvelope(body: unknown): body is EncryptedSyncEnvelope {
-  if (!body || typeof body !== 'object') return false;
-  const obj = body as Record<string, unknown>;
-  const isBase64 = (value: unknown, maxLength: number) =>
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= maxLength &&
-    /^[A-Za-z0-9+/]*={0,2}$/.test(value);
-  return (
-    (obj.format === undefined ? obj.metadataSalt === undefined :
-      obj.format === 2 && isBase64(obj.metadataSalt, 24)) &&
-    typeof obj.id === 'string' &&
-    SAFE_ITEM_ID.test(obj.id) &&
-    typeof obj.version === 'number' &&
-    Number.isSafeInteger(obj.version) && obj.version >= 1 &&
-    typeof obj.updatedAt === 'number' &&
-    Number.isSafeInteger(obj.updatedAt) && obj.updatedAt >= 0 &&
-    (obj.deleted === undefined || typeof obj.deleted === 'boolean') &&
-    typeof obj.checksum === 'string' &&
-    /^[a-f0-9]{64}$/.test(obj.checksum) &&
-    isBase64(obj.iv, 128) &&
-    isBase64(obj.salt, 128) &&
-    isBase64(obj.metadataCiphertext, 32 * 1024 * 1024) &&
-    isBase64(obj.metadataIv, 128) &&
-    (obj.ciphertext === undefined || isBase64(obj.ciphertext, 32 * 1024 * 1024))
-  );
 }
 
 function getGeminiFailure(error: unknown): {
@@ -324,7 +389,7 @@ async function startServer(): Promise<void> {
     }
     next();
   });
-  app.use('/api/sync', express.json({ limit: '32mb' }));
+  app.use('/api/sync', express.json({ limit: MAX_SYNC_BODY_BYTES }));
   app.use('/api/ai', express.json({ limit: '64kb' }));
 
   // Zero-knowledge sync health endpoint
@@ -393,17 +458,18 @@ async function startServer(): Promise<void> {
       const fullPath = path.resolve(workspaceDir, file);
       if (!fullPath.startsWith(workspaceDir + path.sep) || !isSafeSyncPath(fullPath, 'file')) continue;
       try {
-        const raw = fs.readFileSync(fullPath, 'utf-8');
-        const parsed = JSON.parse(raw) as StoredSyncRecord;
+        const stored = readSyncRecord(fullPath);
+        if (!stored) continue;
+        const { record: parsed, tag, byteLength } = stored;
         items.push({
           ...('format' in parsed && parsed.format === 2 ? { format: 2 as const } : {}),
           id: parsed.id,
           version: parsed.version,
           updatedAt: parsed.updatedAt,
           ...('checksum' in parsed ? { checksum: parsed.checksum } : {}),
-          mutationTag: syncRecordTag(raw),
+          mutationTag: tag,
           deleted: Boolean(parsed.deleted),
-          byteLength: Buffer.byteLength(raw, 'utf8'),
+          byteLength,
         });
       } catch {
         // Skip unreadable/corrupt sync envelope
@@ -460,23 +526,24 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (!isValidEnvelope(req.body) || req.body.id !== itemId) {
+      const envelope = parseSyncRecord(req.body, itemId);
+      if (!envelope || !('checksum' in envelope)) {
         res.status(400).json({ error: 'Malformed encrypted sync envelope.' });
         return;
       }
 
       const current = readSyncRecord(itemPath);
       if (!checkSyncCondition(req, res, current)) return;
-      if (req.body.format !== 2 || req.body.deleted) {
+      if (envelope.format !== 2 || envelope.deleted) {
         res.status(409).json({ error: 'Use an updated client to write sync records.' });
         return;
       }
       if (current) {
         const stored = current.record;
-        const newer = req.body.updatedAt > stored.updatedAt ||
-          (req.body.updatedAt === stored.updatedAt && req.body.version > stored.version);
+        const newer = envelope.updatedAt > stored.updatedAt ||
+          (envelope.updatedAt === stored.updatedAt && envelope.version > stored.version);
         const rewrap = 'checksum' in stored && stored.format === undefined &&
-          req.body.updatedAt === stored.updatedAt && req.body.version === stored.version;
+          envelope.updatedAt === stored.updatedAt && envelope.version === stored.version;
         if (stored.deleted || (!newer && !rewrap)) {
           res.status(409).json({ error: 'The stored sync revision cannot be replaced.' });
           return;
@@ -487,24 +554,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const payload: EncryptedSyncEnvelope = {
-        ...(req.body.format === 2 ? { format: 2, metadataSalt: req.body.metadataSalt } : {}),
-        id: req.body.id,
-        version: req.body.version,
-        updatedAt: req.body.updatedAt,
-        deleted: Boolean(req.body.deleted),
-        checksum: req.body.checksum,
-        iv: req.body.iv,
-        salt: req.body.salt,
-        metadataCiphertext: req.body.metadataCiphertext,
-        metadataIv: req.body.metadataIv,
-        ...(req.body.ciphertext ? { ciphertext: req.body.ciphertext } : {}),
-      };
-
+      const payload = { ...envelope, deleted: false };
       const serialized = JSON.stringify(payload);
+      const byteLength = Buffer.byteLength(serialized);
+      if (byteLength > MAX_SYNC_RECORD_BYTES) {
+        res.status(413).json({ error: 'Encrypted sync record exceeds the size limit.' });
+        return;
+      }
       const usage = workspaceUsage(workspaceDir, path.basename(itemPath));
       if (usage.count >= MAX_WORKSPACE_RECORDS ||
-          usage.bytes + Buffer.byteLength(serialized) > MAX_WORKSPACE_BYTES) {
+          usage.bytes + byteLength > MAX_WORKSPACE_BYTES) {
         res.status(507).json({ error: 'Sync workspace storage limit reached.' });
         return;
       }
@@ -690,6 +749,20 @@ async function startServer(): Promise<void> {
       res.sendFile(path.resolve(DIST_DIR, 'index.html'));
     });
   }
+
+  const handleRequestError: ErrorRequestHandler = (error, _req, res, next) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    const status = error?.status;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 500) {
+      res.status(status).json({ error: 'Invalid request.' });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to process the request.' });
+  };
+  app.use(handleRequestError);
 
   const server = app.listen(PORT, '127.0.0.1', () => {
     const address = server.address();
