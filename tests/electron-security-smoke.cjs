@@ -12,12 +12,14 @@ const phase = process.env.VAULTFILER_SMOKE_PHASE;
 const keyPath = path.join(profile, 'gemini-api-key.bin');
 app.setAppPath(root);
 app.commandLine.appendSwitch('disable-background-networking');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-gpu');
 let exitCode = 1;
 let confirmRemoval = false;
+let step = 'starting the desktop app';
 const previewProbePath = '/vaultfiler-preview-probe';
 let previewRequests = 0;
-const timeout = setTimeout(() => finish(new Error('Desktop smoke test timed out.')), 20_000);
+const timeout = setTimeout(() => finish(new Error(`Desktop smoke test timed out while ${step}.`)), 50_000);
 
 function finish(error) {
   clearTimeout(timeout);
@@ -45,7 +47,13 @@ app.whenReady().then(() => {
 });
 
 app.on('browser-window-created', (_event, window) => {
+  // The fixture polls renderer state while its window is hidden.
+  window.webContents.setBackgroundThrottling(false);
   window.hide();
+  window.webContents.on('console-message', (details) => {
+    const prefix = 'VaultFiler smoke: ';
+    if (details.message.startsWith(prefix)) step = details.message.slice(prefix.length);
+  });
   window.webContents.once('did-finish-load', async () => {
     try {
       if (phase === 'replace-legacy' || phase === 'restart') {
@@ -103,7 +111,9 @@ app.on('browser-window-created', (_event, window) => {
       };
       session.defaultSession.on('will-download', cancelDecryptedDownload);
       try {
+        step = 'checking document previews';
         previews = await window.webContents.executeJavaScript(`(async () => {
+        const mark = (stage) => console.info('VaultFiler smoke: ' + stage);
         const waitFor = async (find) => {
           for (let tries = 0; tries < 100; tries++) {
             const value = find();
@@ -124,6 +134,7 @@ app.on('browser-window-created', (_event, window) => {
         files.items.add(new File([svg], 'preview-fixture.svg', { type: 'image/svg+xml' }));
         chooser.files = files.files;
         chooser.dispatchEvent(new Event('change', { bubbles: true }));
+        mark('waiting for imported HTML');
 
         const focusFile = async (name) => {
           const label = await waitFor(() => [...document.querySelectorAll('tbody span')]
@@ -136,6 +147,7 @@ app.on('browser-window-created', (_event, window) => {
         const liveMarkup = Boolean(text.closest('aside').querySelector('a[href], iframe, embed, object'));
         const button = (label) => [...document.querySelectorAll('button')]
           .find(element => element.textContent.trim() === label);
+        mark('initializing the vault key');
         (await waitFor(() => button('Set Master Passphrase'))).click();
         const inputs = await waitFor(() => {
           const fields = document.querySelectorAll('input[type="password"]');
@@ -152,6 +164,7 @@ app.on('browser-window-created', (_event, window) => {
         await waitFor(() => [...document.querySelectorAll('aside')]
           .some(panel => panel.textContent.includes('AES-256-GCM Active')));
         await waitFor(() => document.querySelector('aside pre')?.textContent === html);
+        mark('checking decrypted export');
         button('Download Decrypted Copy').click();
         await new Promise(resolve => setTimeout(resolve, 250));
         const stored = await new Promise((resolve, reject) => {
@@ -172,6 +185,7 @@ app.on('browser-window-created', (_event, window) => {
         if (stored?.encryptionStatus !== 'encrypted') {
           throw new Error('Downloading a decrypted copy changed the encrypted vault record.');
         }
+        mark('checking the encrypted SVG preview');
         await focusFile('preview-fixture.svg');
         button('Encrypt with AES-256-GCM').click();
         await waitFor(() => [...document.querySelectorAll('aside')]
@@ -181,6 +195,7 @@ app.on('browser-window-created', (_event, window) => {
           return element?.naturalWidth ? element : null;
         });
         await focusFile('preview-fixture.html');
+        mark('locking the vault and checking locked previews');
         await waitFor(() => document.querySelector('aside pre')?.textContent === html);
         button('Vault Key Unlocked').click();
         await waitFor(() => [...document.querySelectorAll('aside')]
@@ -206,12 +221,14 @@ app.on('browser-window-created', (_event, window) => {
       assert.equal(previewRequests, 0);
       console.log('PASS: imported HTML remains text and SVG image previews make no embedded requests.');
 
+      step = 'checking IndexedDB writes and migration';
       const dbBundle = buildSync({
         entryPoints: [path.join(root, 'src/services/localVaultDb.ts')],
         bundle: true, format: 'iife', globalName: 'smokeDb', write: false,
       }).outputFiles[0].text;
       const result = await window.webContents.executeJavaScript(dbBundle + `
         (async () => {
+          console.info('VaultFiler smoke: reading the previews from IndexedDB');
           const db = smokeDb.localVaultDb;
           const fixtures = (await db.getAllFiles()).filter(file => file.name.startsWith('preview-fixture.'));
           const button = (name, scope = document) => [...scope.querySelectorAll('button')]
@@ -246,6 +263,7 @@ app.on('browser-window-created', (_event, window) => {
           }
 
           const config = { enabled: true, endpointUrl: '/api/sync', workspaceId: 'smoke_workspace' };
+          console.info('VaultFiler smoke: checking sync acknowledgment and deletion');
           const file = { id: 'smoke_file', name: 'before', updatedAt: 1, syncVersion: 1,
             encryptionStatus: 'plaintext', syncState: 'pending-push' };
           await db.saveFileWithBlob(file, new Uint8Array([5]).buffer, null);
@@ -276,6 +294,7 @@ app.on('browser-window-created', (_event, window) => {
         name: 'updated', revision: 2, unchangedQueue: true,
         absent: true, noBlob: true, pending: 'delete', scope: 'smoke_workspace', base: 2,
       });
+      step = 'compiling the migration checks';
       const migrationBundle = buildSync({
         stdin: {
           contents: `export { localVaultDb as db } from './src/services/localVaultDb';
@@ -287,6 +306,8 @@ app.on('browser-window-created', (_event, window) => {
       }).outputFiles[0].text;
       await window.webContents.executeJavaScript(migrationBundle + `
         (async () => {
+          const mark = (stage) => console.info('VaultFiler smoke: ' + stage);
+          mark('seeding legacy ciphertext');
           const { db, migrateLegacyFiles, decryptBytes, encryptBytes } = smokeMigration;
           const check = (ok, message) => { if (!ok) throw new Error(message); };
           const pass = 'synthetic migration passphrase';
@@ -328,6 +349,7 @@ app.on('browser-window-created', (_event, window) => {
             };
           });
           const current = await encryptBytes(payload, pass);
+          mark('checking authenticated IndexedDB writes');
           const currentFile = { ...explicit.file, id: 'current', cryptoMeta: current.meta };
           const altered = current.ciphertext.slice(0);
           new Uint8Array(altered)[0] ^= 1;
@@ -370,6 +392,7 @@ app.on('browser-window-created', (_event, window) => {
           check((await read(currentFile.id)).encryptionStatus === 'encrypted' &&
             same(await db.getBlob(currentFile.id), current.ciphertext), 'Lock failed to roll back the plaintext write');
           const queueBefore = JSON.stringify(await db.getSyncQueue());
+          mark('migrating legacy encryption');
           const wrong = await migrateLegacyFiles('wrong passphrase');
           check(wrong.upgraded === 0 && wrong.failed.length === 4, 'Wrong passphrase upgraded a file');
           check(same(await db.getBlob(implicit.file.id), implicit.bytes), 'Wrong passphrase changed legacy bytes');

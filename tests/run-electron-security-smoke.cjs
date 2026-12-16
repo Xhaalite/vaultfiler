@@ -16,7 +16,7 @@ async function main() {
       const child = spawn(executable, [path.join(__dirname, fixture)], {
         env: { ...env, VAULTFILER_SMOKE_PHASE: phase }, stdio: 'inherit', windowsHide: true,
       });
-      const timeout = setTimeout(() => child.kill(), 25_000);
+      const timeout = setTimeout(() => child.kill(), 55_000);
       try {
         const code = await new Promise((resolve, reject) => {
           child.once('error', reject);

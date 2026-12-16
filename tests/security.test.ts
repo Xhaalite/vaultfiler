@@ -88,6 +88,28 @@ test('ZIP export skips locked files and cancels when the unlock session ends', a
   assert.equal(createUrl.mock.callCount(), 0);
 });
 
+test('ZIP export uses portable, unique leaf names', async (t) => {
+  const names = ['folder/report.txt', 'other\\REPORT.TXT', 'AUX.txt', 'invoice:backup.txt'];
+  const files = names.map((name, index) => ({
+    id: String(index), name, encryptionStatus: 'plaintext',
+  } as VaultFile));
+  t.mock.method(localVaultDb, 'getBlob', async (id: string) => text(id).buffer);
+  let archive: Blob | undefined;
+  const stop = new Error('Intercept synthetic ZIP download');
+  t.mock.method(URL, 'createObjectURL', (blob: Blob) => {
+    archive = blob;
+    throw stop;
+  });
+  await assert.rejects(exportBatchZip(files, null), stop);
+  assert.ok(archive);
+  const zip = await JSZip.loadAsync(await archive.arrayBuffer());
+  const expected = ['report.txt', 'REPORT (2).TXT', '_AUX.txt', 'invoice_backup.txt'];
+  assert.deepEqual(Object.keys(zip.files), expected);
+  for (const [index, name] of expected.entries()) {
+    assert.equal(await zip.file(name)?.async('string'), String(index));
+  }
+});
+
 test('single-file export does not download after the original unlock session ends', async (t) => {
   const encrypted = await encryptBytes(text('synthetic file export').buffer, passphrase);
   const file = { id: 'private_file', name: 'private.txt', encryptionStatus: 'encrypted',
@@ -232,6 +254,7 @@ async function withServer(
   desktop: boolean,
   token: string,
   run: (url: string, child: ChildProcess, root: string) => Promise<void>,
+  mode = 'production',
 ) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'vaultfiler-test-'));
   const child = spawn(process.execPath, ['server.ts'], {
@@ -239,7 +262,8 @@ async function withServer(
       SystemRoot: process.env.SystemRoot,
       TEMP: process.env.TEMP,
       TMP: process.env.TMP,
-      NODE_ENV: 'production',
+      NODE_ENV: mode,
+      DISABLE_HMR: 'true',
       PORT: '0',
       VAULTFILER_ROOT_DIR: root,
       VAULTFILER_DESKTOP: desktop ? '1' : '0',
@@ -277,6 +301,20 @@ async function withServer(
 
 const token = 'synthetic-api-token-for-loopback-tests-only';
 
+test('development assets exclude sync records', async () => {
+  const fixture = await mkdtemp(path.join(process.cwd(), '.vaultfiler-dev-test-'));
+  try {
+    const name = 'fixture.enc.json';
+    await writeFile(path.join(fixture, name), '{}');
+    await withServer(false, '', async (url) => {
+      assert.equal((await fetch(url + '/')).status, 200);
+      assert.equal((await fetch(url + '/' + path.basename(fixture) + '/' + name)).status, 403);
+    }, 'development');
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
+
 test('desktop API requires its token for sync and AI and keeps provider credentials on IPC', async () => {
   await withServer(true, token, async (url, child) => {
     const item = '/api/sync/workspace_test/items/file_test';
@@ -307,6 +345,74 @@ test('desktop API requires its token for sync and AI and keeps provider credenti
       configured = status.configured;
     }
     assert.equal(configured, true);
+  });
+});
+
+test('sync reads handle corrupt and oversized records without returning them', async () => {
+  await withServer(true, token, async (url, _child, root) => {
+    const id = 'file_corrupt';
+    const directory = path.join(root, '.vault-sync', 'workspace_test');
+    const recordPath = path.join(directory, id + '.enc.json');
+    await mkdir(directory);
+    const endpoint = url + '/api/sync/workspace_test';
+    const headers = { 'X-VaultFiler-Token': token };
+    const assertUnavailable = async () => {
+      const manifest = await fetch(endpoint + '/manifest', { headers });
+      assert.equal(manifest.status, 200);
+      assert.deepEqual((await manifest.json()).items, []);
+      const item = await fetch(endpoint + '/items/' + id, { headers });
+      assert.equal(item.status, 500);
+      assert.deepEqual(await item.json(), { error: 'Unable to read encrypted record.' });
+    };
+    const revision = { id, version: 1, updatedAt: 0 };
+    const tombstone = { ...revision, deleted: true };
+    const envelope = {
+      ...revision, format: 2, checksum: 'a'.repeat(64),
+      iv: 'AAAAAAAAAAAAAAAA', salt: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      metadataIv: 'AAAAAAAAAAAAAAAA', metadataSalt: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      metadataCiphertext: 'AAAAAAAAAAAAAAAAAAAAAA==',
+    };
+    await writeFile(recordPath, JSON.stringify(tombstone));
+    const manifest = await (await fetch(endpoint + '/manifest', { headers })).json();
+    assert.equal(manifest.items.length, 1);
+    assert.equal(manifest.items[0].id, id);
+    assert.equal(manifest.items[0].deleted, true);
+    assert.equal((await fetch(endpoint + '/items/' + id, { headers })).status, 404);
+
+    await writeFile(recordPath, JSON.stringify(envelope));
+    assert.deepEqual(await (await fetch(endpoint + '/items/' + id, { headers })).json(), envelope);
+
+    const missingFields = Object.keys(envelope).filter((field) => field !== 'format').map((missing) =>
+      Object.fromEntries(Object.entries(envelope).filter(([field]) => field !== missing)));
+    const malformedCrypto = [
+      { ...envelope, iv: 'AAAAAAAAAAAAAAAAAAAAAA==' },
+      { ...envelope, metadataIv: 'AAAAAAAAAAAAAAA=' },
+      { ...envelope, salt: 'AAAAAAAAAAAAAAAAAAAAAB==' },
+      { ...envelope, metadataSalt: 'A' },
+      { ...envelope, metadataCiphertext: 'AAAA' },
+      { ...envelope, ciphertext: 'AAAA=AAA' },
+    ];
+    for (const invalid of malformedCrypto) {
+      const response = await fetch(endpoint + '/items/' + id, {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json', 'If-None-Match': '*' },
+        body: JSON.stringify(invalid),
+      });
+      assert.equal(response.status, 400);
+    }
+    for (const invalid of [
+      revision,
+      { id, version: 1, deleted: true, other: 0 },
+      { ...tombstone, other: 0 },
+      { ...envelope, unrelated: true },
+      ...missingFields,
+      ...malformedCrypto,
+    ]) {
+      await writeFile(recordPath, JSON.stringify(invalid));
+      await assertUnavailable();
+    }
+    await truncate(recordPath, 32 * 1024 * 1024 + 65);
+    await assertUnavailable();
   });
 });
 
