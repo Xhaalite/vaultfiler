@@ -107,10 +107,17 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': projectRoot,
       },
     },
     server: {
+      fs: {
+        // Keep Vite's sensitive-file defaults and serve sync records only through the API.
+        deny: [
+          '.env', '.env.*', '*.{crt,pem,key,p12,pfx,cer,der}', '.npmrc', '.yarnrc.yml', '**/.git/**',
+          '**/.vault-sync/**', '**/*.enc.json', '**/*.enc.json.*.tmp',
+        ],
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
