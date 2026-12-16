@@ -10,7 +10,7 @@ and export, and the assistant's document consent flow.
 | --- | --- |
 | Vault filenames can become unsafe ZIP extraction paths or collide in the archive. | Export uses portable leaf names, handles reserved Windows names, and assigns unique names even on case-insensitive filesystems. Folder paths are flattened in the archive. |
 | Development asset serving can expose stored sync envelopes outside the authenticated API. | Vite denies the default sync directory and sync record names, including temporary write files. Its existing secret-file restrictions are retained. |
-| Sync routes trusted parsed files on disk and could allocate memory for arbitrarily large records. | Reads use a bounded file descriptor, check file identity and record shape, and omit invalid records from manifests. Direct reads fail with a generic error. Valid legacy envelopes, current envelopes, tombstones, and revision tags remain compatible. |
+| Sync routes trusted parsed files on disk and could allocate memory for arbitrarily large records. | Reads use a bounded file descriptor, check file identity and record shape, and omit invalid records from manifests. Tombstones must contain exactly their four expected own keys. Envelopes must contain their required own keys, including the metadata salt for format 2. Direct reads fail with a generic error. Valid legacy envelopes, current envelopes, tombstones, and revision tags remain compatible. |
 
 The lockfile upgrades Vite, the Vite React plugin, and tsx within the existing
 version ranges. The update adds no package names and requires no new lifecycle
@@ -18,13 +18,24 @@ script permissions.
 
 The 36-test suite, TypeScript check, production build, Electron bundle builds,
 and Windows Electron smoke tests passed. The smoke fixture disables background
-timer throttling for its hidden window so that renderer polling stays reliable.
+scheduling and timer throttling for its hidden window and reports the active
+step if the deadline expires.
 Both the full and production-only npm audits reported zero known vulnerabilities.
+The unsigned, unpacked Windows build matched the tested bundles, excluded
+environment files and vault data, and had all four configured fuses disabled.
 
 The sync service still depends on the operating system to protect the storage
 directory and its ancestors from concurrent replacement by other local processes.
 This audit used synthetic vault data and exercised the assistant credential and
 consent boundaries without sending documents to Gemini.
+
+## 2026-12-16 sync parser follow-up
+
+The server now constructs a fresh record for each validated read or upload.
+It checks canonical Base64, the IV and salt sizes used by both supported
+formats, and the minimum GCM authentication tag length. Revision tags still
+hash the original serialized record. The client authenticates encrypted
+contents when it decrypts them.
 
 ## 2026-12-09 review
 
