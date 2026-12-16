@@ -29,6 +29,22 @@ export function computeRenamedFilename(
   return `${config.prefix}${nextBase}${config.suffix}${seq}${ext}`.trim() || originalName;
 }
 
+function zipEntryName(originalName: string, usedNames: Set<string>): string {
+  const leaf = originalName.split(/[\\/]/).pop() ?? '';
+  let name = leaf.normalize('NFC').replace(/[<>:"|?*\x00-\x1f\x7f]/g, '_').trim().replace(/[. ]+$/, '');
+  if (!name) name = 'file';
+  if (/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(name)) name = '_' + name;
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let unique = name;
+  for (let suffix = 2; usedNames.has(unique.toLowerCase()); suffix++) {
+    unique = `${stem} (${suffix})${ext}`;
+  }
+  usedNames.add(unique.toLowerCase());
+  return unique;
+}
+
 export async function exportBatchZip(
   files: VaultFile[],
   passphrase: string | null,
@@ -36,6 +52,7 @@ export async function exportBatchZip(
   signal?: AbortSignal,
 ): Promise<{ exportedCount: number; skippedEncrypted: number }> {
   const zip = new JSZip();
+  const usedNames = new Set<string>();
   let exportedCount = 0;
   let skippedEncrypted = 0;
   const decrypted = new Set<ArrayBuffer>();
@@ -60,14 +77,14 @@ export async function exportBatchZip(
           const plain = await decryptBytes(rawBlob, passphrase, file.cryptoMeta, undefined, signal);
           decrypted.add(plain);
           signal?.throwIfAborted();
-          zip.file(file.name, plain);
+          zip.file(zipEntryName(file.name, usedNames), plain);
           exportedCount++;
         } catch {
           signal?.throwIfAborted();
           skippedEncrypted++;
         }
       } else {
-        zip.file(file.name, rawBlob);
+        zip.file(zipEntryName(file.name, usedNames), rawBlob);
         exportedCount++;
       }
       if (onProgress) onProgress(i + 1, files.length);
