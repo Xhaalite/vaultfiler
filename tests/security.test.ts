@@ -305,10 +305,18 @@ test('development assets exclude sync records', async () => {
   const fixture = await mkdtemp(path.join(process.cwd(), '.vaultfiler-dev-test-'));
   try {
     const name = 'fixture.enc.json';
+    const syncDir = path.join(fixture, '.vault-sync');
+    const tempName = 'fixture.enc.json.0123456789abcdef01234567.tmp';
+    await mkdir(syncDir);
     await writeFile(path.join(fixture, name), '{}');
+    await writeFile(path.join(syncDir, 'workspace.enc.json'), '{}');
+    await writeFile(path.join(fixture, tempName), '{}');
     await withServer(false, '', async (url) => {
       assert.equal((await fetch(url + '/')).status, 200);
-      assert.equal((await fetch(url + '/' + path.basename(fixture) + '/' + name)).status, 403);
+      const fixtureUrl = url + '/' + path.basename(fixture);
+      assert.equal((await fetch(fixtureUrl + '/' + name)).status, 403);
+      assert.equal((await fetch(fixtureUrl + '/.vault-sync/workspace.enc.json')).status, 403);
+      assert.equal((await fetch(fixtureUrl + '/' + tempName)).status, 403);
     }, 'development');
   } finally {
     await rm(fixture, { recursive: true, force: true });
