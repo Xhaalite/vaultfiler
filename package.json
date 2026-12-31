@@ -59,7 +59,7 @@
     "@electron/asar": "^4.3.4",
     "cross-spawn": "^7.1.2",
     "glob": "^14.0.6",
-    "minimatch": "^11.0.10",
+    "minimatch": "^11.0.31",
     "tar": "^8.1.4"
   },
   "allowScripts": {
